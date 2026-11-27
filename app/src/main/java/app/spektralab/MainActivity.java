@@ -3643,6 +3643,37 @@ public class MainActivity extends Activity {
     private static final float VIEW_VIGNETTE_MID = 50f;
 
     private static final int PREVIEW_LONG_EDGE = 2048;
+    private static final int PREVIEW_TIER_DEFAULT = 3072;
+    private static final int PREVIEW_MAX_ENGINE_EDGE = 8192;
+
+    /**
+     * User-selected editor preview clarity tier:
+     * 2048 = 标准流畅, 3072 = 高清均衡 (default), 4096 = 超清细节, 0 = 原图无损 (1:1 up to 8192px GPU/engine max).
+     */
+    private int previewTierPref() {
+        final int v = getSharedPreferences("ui", MODE_PRIVATE)
+                .getInt("preview_tier", PREVIEW_TIER_DEFAULT);
+        if (v == 0 || v == 2048 || v == 3072 || v == 4096) return v;
+        return PREVIEW_TIER_DEFAULT;
+    }
+
+    /** Effective long-edge cap for SpektraLab engine `preview_long_edge` (schema max 8192) & canvas bitmaps. */
+    private int canvasPreviewEdge() {
+        final int tier = previewTierPref();
+        if (tier <= 0) {
+            final int srcLong = Math.max(sourceWidth, sourceHeight);
+            if (srcLong > 0) {
+                return Math.max(800, Math.min(PREVIEW_MAX_ENGINE_EDGE, srcLong));
+            }
+            return PREVIEW_MAX_ENGINE_EDGE;
+        }
+        return Math.max(800, Math.min(PREVIEW_MAX_ENGINE_EDGE, tier));
+    }
+
+    /** Effective long-edge cap for Fotufilm editor preview (`maxEdge`, capped at 8192 for GPU Canvas safety). */
+    private int fotuPreviewEdge() {
+        return canvasPreviewEdge();
+    }
     /** The engine refuses `preview_long_edge` below 800 (params.cpp), so the
      *  catalogue pass uses exactly that floor: the smallest legal frame. */
     /** One thread in the fotufilm host at a time; see `fotuDevelop`. */
@@ -17720,6 +17751,7 @@ public class MainActivity extends Activity {
                 "将当前调色套用到多张照片…",
                 "预设库与保存预设…",
                 histogramOn ? "隐藏左上角直方图" : "显示左上角直方图",
+                "预览清晰度：" + previewTierShortValue() + "…",
                 "导入更多照片…",
                 "应用设置…"
         };
@@ -17776,9 +17808,12 @@ public class MainActivity extends Activity {
                     showInAppToast(histogramOn ? "已显示直方图" : "已隐藏直方图");
                     break;
                 case 5:
-                    showImportMenu();
+                    showPreviewTierSheet();
                     break;
                 case 6:
+                    showImportMenu();
+                    break;
+                case 7:
                     showSettings();
                     break;
                 default:
@@ -18094,7 +18129,7 @@ public class MainActivity extends Activity {
             // the picture could only get bigger. Each frame is now its own
             // baseline.
             final float ratio = span / Math.max(1f, canvasPinchStartSpan);
-            final float want = Math.max(0.2f, Math.min(8f, canvasPinchStartZoom * ratio));
+            final float want = Math.max(0.2f, Math.min(16f, canvasPinchStartZoom * ratio));
             final float cx = (ev.getX(0) + ev.getX(1)) / 2f;
             final float cy = (ev.getY(0) + ev.getY(1)) / 2f;
             final float k = want / Math.max(1e-4f, canvasPinchStartZoom);
@@ -18103,7 +18138,7 @@ public class MainActivity extends Activity {
             final float py = (canvasPinchStartPanY - (canvasPinchStartCy - compare.getHeight() / 2f)) * k
                     + (cy - compare.getHeight() / 2f);
             compare.setView(want, px, py);
-            canvasPinchStartZoom = Math.max(0.2f, Math.min(8f, want));
+            canvasPinchStartZoom = Math.max(0.2f, Math.min(16f, want));
             canvasPinchStartSpan = span;
             canvasPinchStartCx = cx;
             canvasPinchStartCy = cy;
@@ -30773,7 +30808,7 @@ public class MainActivity extends Activity {
         // tier's cached negative.
         if (prefetchEdgeMoved) {
             prefetchEdgeMoved = false;
-            setPrefetchEdge(PREVIEW_LONG_EDGE);
+            setPrefetchEdge(canvasPreviewEdge());
         }
         if (generation != prefetchGeneration) return;
         prefetchRunning = false;
@@ -33485,7 +33520,7 @@ public class MainActivity extends Activity {
         private void updatePinch(android.view.MotionEvent e) {
             if (e.getPointerCount() < 2 || pinchStartSpan <= 1f) return;
             final float span = Math.max(1f, twoFingerSpan(e));
-            final float want = Math.max(0.2f, Math.min(8f, pinchStartZoom * span / pinchStartSpan));
+            final float want = Math.max(0.2f, Math.min(16f, pinchStartZoom * span / pinchStartSpan));
             // Keep the point between the fingers under the fingers.
             final float cx = (e.getX(0) + e.getX(1)) / 2f;
             final float cy = (e.getY(0) + e.getY(1)) / 2f;
@@ -33543,7 +33578,7 @@ public class MainActivity extends Activity {
 
         /** Set the view outright; the caller has already worked out the pan. */
         void setView(float z, float px, float py) {
-            zoom = Math.max(0.2f, Math.min(8f, z));
+            zoom = Math.max(0.2f, Math.min(16f, z));
             panX = px;
             panY = py;
             if (zoom <= 1.005f) { panX = 0f; panY = 0f; }
@@ -34814,6 +34849,10 @@ public class MainActivity extends Activity {
                 () -> showSettings("lang")));
 
         settingsGroup("画布与预览 \u00b7 PREVIEW");
+        settingsAdd(settingsRow("编辑预览清晰度",
+                "控制导入原图与胶片渲染预览分辨率；最高支持 1:1 原图尺寸，放大看颗粒依然锐利",
+                previewTierShortValue(), true, this::showPreviewTierSheet));
+        settingsRule();
         settingsAdd(settingsSwitch("直方图", "在编辑器画布左上角实时叠加亮度与色彩分布", histogramOn, on -> {
             histogramOn = on;
             getSharedPreferences("ui", MODE_PRIVATE).edit()
@@ -34910,6 +34949,60 @@ public class MainActivity extends Activity {
                 "#7DD3FC 低饱和冷银蓝 · 进一步降低界面色偏干扰",
                 LrTheme.ACCENT_ICE.equals(cur),
                 () -> { LrTheme.tick(settingsScreen); applyLiveAccent(LrTheme.ACCENT_ICE); }));
+    }
+
+    private String previewTierShortValue() {
+        final int tier = previewTierPref();
+        if (tier == 2048) return "标准 2048px";
+        if (tier == 3072) return "高清 3072px";
+        if (tier == 4096) return "超清 4096px";
+        return "原图 1:1";
+    }
+
+    private void showPreviewTierSheet() {
+        final int cur = previewTierPref();
+        final int[] tiers = {2048, 3072, 4096, 0};
+        final String[] names = {
+                "标准流畅 · 2048 px（约 2.8 MP · 调参最快、最省显存）",
+                "高清均衡 · 3072 px（约 6.3 MP · 默认推荐，2K 屏幕点对点清晰）",
+                "超清细节 · 4096 px（4K / 约 12 MP · 双指放大查看颗粒依然锐利）",
+                "原图无损 · 1:1 原尺寸（按原图真实分辨率预览，最高 8192 px / 50 MP+）"
+        };
+        for (int i = 0; i < tiers.length; ++i) {
+            if (tiers[i] == cur) names[i] = names[i] + "  \u00b7 现在";
+        }
+        showActionSheet("编辑预览清晰度",
+                "决定编辑页「原图预览」与「胶片成片预览」的画布分辨率（不影响「导出 → 全尺寸」）。\n"
+                        + "拖动滑杆过程中仍会自动降采样保流畅，松手后立即按所选挡位出高清图。",
+                names, which -> {
+                    if (which < 0 || which >= tiers.length) return;
+                    final int chosen = tiers[which];
+                    getSharedPreferences("ui", MODE_PRIVATE).edit()
+                            .putInt("preview_tier", chosen).apply();
+                    if (settingsOpen) fillSettings();
+                    applyPreviewTierLive();
+                    showInAppToast("预览清晰度已切换为：" + previewTierShortValue());
+                });
+    }
+
+    private void applyPreviewTierLive() {
+        if (currentFrame < 0 || currentFrame >= frames.size()) return;
+        final int edge = canvasPreviewEdge();
+        if (session != null) {
+            setPrefetchEdge(edge);
+        }
+        if (showingOriginal || filmStock == null) {
+            // Re-open current photo cleanly at the newly selected preview resolution
+            if (!batchExportRunning) {
+                reopenFrameForced(currentFrame);
+            }
+            return;
+        }
+        // Refresh underlying beforeBitmap asynchronously and re-render current film at new tier
+        refreshOriginalView();
+        if (!batchExportRunning) {
+            renderImage();
+        }
     }
 
     private String libraryColsValue() {
@@ -36166,7 +36259,12 @@ public class MainActivity extends Activity {
             e1001Offered = false;
             // An explicit "render smaller" from the failure sheet outranks the
             // native default: the user asked for that one.
-            final int capPixels = forcedCap > 0 ? forcedCap : maxImportPixels();
+            int baseCap = forcedCap > 0 ? forcedCap : maxImportPixels();
+            if (forcedCap <= 0 && previewTierPref() == 0
+                    && availableMemoryBytes() >= (1600L << 20)) {
+                baseCap = Math.max(baseCap, 50_500_000);
+            }
+            final int capPixels = baseCap;
             final int edgeCap = IMPORT_LONG_EDGE;
             // The cleanup above (shelf queue, session close, gc) is its own
             // stretch; without this mark a death there would still be reported
@@ -36279,20 +36377,20 @@ public class MainActivity extends Activity {
             sourcePixelsH = sourceHeight;
             liftRows(sourceBitmap, sourcePixels, sourceWidth, sourceHeight);
             
-            final int pw = Math.max(1, Math.round(sourceWidth * Math.min(1f, 1024f / Math.max(sourceWidth, sourceHeight))));
-            final int ph = Math.max(1, Math.round(sourceHeight * Math.min(1f, 1024f / Math.max(sourceWidth, sourceHeight))));
-            // **`createScaledBitmap` hands back the source itself when the
-            // target size already matches**, and a bitmap straight out of
-            // `BitmapFactory` is immutable, so that is the branch every picture
-            // whose long edge is at most 1024 takes. The recycle below then left
-            // `compare` holding a dead bitmap: the next draw threw
-            // "Canvas: trying to use a recycled bitmap", and because the same
-            // picture is re-imported by `restoreSessionState` the app died on
-            // every launch until its data was cleared.
-            Bitmap preview = Bitmap.createScaledBitmap(sourceBitmap, pw, ph, true);
-            if (preview == sourceBitmap) {
-                preview = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false);
-                if (preview == null) preview = sourceBitmap;
+            final float beforeEdgeCap = (float) canvasPreviewEdge();
+            final float beforeScale = Math.min(1f, beforeEdgeCap / Math.max(sourceWidth, sourceHeight));
+            final int pw = Math.max(1, Math.round(sourceWidth * beforeScale));
+            final int ph = Math.max(1, Math.round(sourceHeight * beforeScale));
+            Bitmap preview;
+            if (pw == sourceWidth && ph == sourceHeight) {
+                // Keep original-size bitmap directly without allocating a duplicate 100-200 MB copy
+                preview = sourceBitmap;
+            } else {
+                preview = Bitmap.createScaledBitmap(sourceBitmap, pw, ph, true);
+                if (preview == sourceBitmap) {
+                    preview = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false);
+                    if (preview == null) preview = sourceBitmap;
+                }
             }
             beforeBitmap = preview;
             compare.setBefore(beforeBitmap);
@@ -36782,7 +36880,10 @@ public class MainActivity extends Activity {
             Bitmap b = null;
             synchronized (renderMutex) {
                 final SpektraLabEngine.Session s = session;
-                if (s != null) b = exportSourceBitmap(s, 0.0);
+                if (s != null) {
+                    setPrefetchEdge(canvasPreviewEdge());
+                    b = exportSourceBitmap(s, 0.0);
+                }
             }
             if (b == null) return;
             final Bitmap shown = b;
@@ -36958,9 +37059,11 @@ public class MainActivity extends Activity {
                     // `params_delta: expected a string at byte 147` -- byte 147
                     // is the first `0` of `00`. Every raw import on such a phone
                     // died with E-1106 (SL-261121-130E).
+                    final int initPreviewEdge = previewTierPref() == 0
+                            ? PREVIEW_MAX_ENGINE_EDGE : canvasPreviewEdge();
                     String params = String.format(java.util.Locale.US,
-                        "{%s\"print_stock\":\"%s\",\"input_color_space\":\"ProPhoto RGB\",\"input_cctf_decoding\":false,\"output_color_space\":\"sRGB\",\"print_exposure\":%.2f,\"preview_long_edge\":2048}",
-                        filmField, spkPaper, printExposure
+                        "{%s\"print_stock\":\"%s\",\"input_color_space\":\"ProPhoto RGB\",\"input_cctf_decoding\":false,\"output_color_space\":\"sRGB\",\"print_exposure\":%.2f,\"preview_long_edge\":%d}",
+                        filmField, spkPaper, printExposure, initPreviewEdge
                     );
                     
                     try { DebugSink.text("open-params", "path=" + filePath + "\n" + params); } catch (Throwable ignored) {}
@@ -36979,7 +37082,12 @@ public class MainActivity extends Activity {
                         try { DebugSink.text("import-mode", "native size, no cap"); } catch (Throwable ignored) { }
                     }
                     rawFilePath = filePath;
-                    importCapPixels = nativeSize ? 0 : maxImportPixels();
+                    int rawBudget = nativeSize ? 0 : maxImportPixels();
+                    if (!nativeSize && previewTierPref() == 0
+                            && availableMemoryBytes() >= (1600L << 20)) {
+                        rawBudget = Math.max(rawBudget, 50_500_000);
+                    }
+                    importCapPixels = rawBudget;
                     // **The frame's own balance, if it had one.** A frame
                     // reopened from the strip restores `wbUserMul` through
                     // `applyLook`; without passing it here the reopen decodes
@@ -39932,7 +40040,14 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             java.io.File file = null;
             Throwable failure = null;
-            try { file = fotuDevelop(id, medium, FOTU_PREVIEW_EDGE, "p", true, "jpg", geo); }
+            try {
+                final int fotuEdge = fotuPreviewEdge();
+                final String source = fotuSourceFile();
+                if (source == null) throw new java.io.IOException("读不到原图文件；请重新导入这一张");
+                file = fotuDevelopFrom(source, id, medium, fotuEdge, "p", true, "jpg",
+                        fotuEdge == 0 || fotuEdge >= FOTU_REBATE_MIN_EDGE,
+                        geo, fotuEdge >= 4096 ? 0.97f : 0.95f);
+            }
             catch (Throwable t) { failure = t; }
             final java.io.File written = file;
             final Throwable error = failure;
@@ -41485,7 +41600,7 @@ public class MainActivity extends Activity {
                 () -> fotuPrintLight, v -> fotuPrintLight = v);
     }
 
-    private void renderImage() { renderImage(PREVIEW_LONG_EDGE); }
+    private void renderImage() { renderImage(canvasPreviewEdge()); }
 
     private void renderImage(int longEdge) {
         try {
