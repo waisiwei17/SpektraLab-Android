@@ -652,6 +652,10 @@ public class MainActivity extends Activity {
         // **Before the first layout.** A palette applied afterwards would mean
         // rebuilding every widget, so the preference is read once here and the
         // switch asks for a restart.
+        final android.content.SharedPreferences bootUiPrefs =
+                getSharedPreferences("ui", MODE_PRIVATE);
+        LrTheme.applyAccent(bootUiPrefs.getString("lr_accent", LrTheme.ACCENT_BLUE));
+        LrTheme.hapticsEnabled = bootUiPrefs.getBoolean("haptics", true);
         applyPalette(true);
         // **Before the first layout**, so a phone held sideways builds the two
         // columns once instead of building the portrait tree and re-parenting it.
@@ -663,7 +667,7 @@ public class MainActivity extends Activity {
         arrivalAnim();
         // Same contract: every bar reads the static at draw time, so setting it
         // before the first panel is built is enough.
-        DialBar.setStyle(getSharedPreferences("ui", MODE_PRIVATE).getInt("slider_style", DialBar.STYLE_TRACK));
+        DialBar.setStyle(bootUiPrefs.getInt("slider_style", DialBar.STYLE_TRACK));
         // **The engine is a per-photograph decision, never a remembered one.**
         //
         // It used to be read back from the preferences, and a remembered "spk"
@@ -740,12 +744,16 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration cfg) {
         super.onConfigurationChanged(cfg);
-        // The stage was measured for the old window; one way to be right on the
-        // other side of a turn is to put the board back and let the user open it
-        // again.
         try { closeCurveStage(); } catch (Throwable ignored) { }
         try {
             applyEditorLayout();
+            if (lrBottomBar != null) lrBottomBar.repositionIndicator();
+            if (inAppToast != null) {
+                inAppToast.setMaxWidth(Math.round(cfg.screenWidthDp
+                        * 0.82f * getResources().getDisplayMetrics().density));
+            }
+            syncLocalOverlay();
+            refreshEditorPhotoPill();
             if (lightDesk != null) lightDesk.invalidate();
             if (negDesk != null) negDesk.requestLayout();
         } catch (Throwable t) {
@@ -1020,7 +1028,7 @@ public class MainActivity extends Activity {
     private View edgeCardRebate, edgeCardDate, edgeCardPf, edgeCardFrame;
     /** Each card's summary supplier and the line it writes into. */
     private final java.util.List<Object[]> edgeCardRefs = new java.util.ArrayList<>();
-    private int edgePageIndex = -1;
+    private int edgePageIndex = 0;
     /** Ceiling for a 边框 sub-page, in dp.
      *
      *  <p>The tallest legitimate one is 日期水印: a 38 dp head over a body capped
@@ -1912,6 +1920,7 @@ public class MainActivity extends Activity {
          *  effect tuned for a linear actuator. Length is what made a hand-rolled
          *  pulse feel loose. */
         private void haptic(boolean strong) {
+            if (!LrTheme.hapticsEnabled) return;
             final long now = android.os.SystemClock.uptimeMillis();
             if (now - lastHapticAt < (strong ? 90 : 65)) return;
             lastHapticAt = now;
@@ -2269,6 +2278,8 @@ public class MainActivity extends Activity {
         /** The rebate's own draws. */
         int cameraSeed = 1, frameSeed = 1;
         boolean overscanOn, dateOn;
+        boolean spotOn = false;
+        float spotX = 0.5f, spotY = 0.5f, spotR = 0.25f, spotEv = -0.6f;
         String overscanFormat;
         boolean overscanPair, pairTone;
         float pairSplit = 0.514f;
@@ -2532,6 +2543,11 @@ public class MainActivity extends Activity {
             putNum(o, "psr", l.pairShadowRoom);
             o.put("lmig", 1);      // see the unit change in `lookFromJson`
             o.put("date", l.dateOn);
+            o.put("spon", l.spotOn);
+            putNum(o, "spx", l.spotX);
+            putNum(o, "spy", l.spotY);
+            putNum(o, "spr", l.spotR);
+            putNum(o, "spev", l.spotEv);
             // **fotufilm's own keys, all prefixed `ft`.** `mm` was taken by
             // `filmFormatMm` and `mm` for the meter method once collided with
             // it (SL-261106-8B0D, `auto_exposure_method = "24"`); a prefix that
@@ -2772,6 +2788,11 @@ public class MainActivity extends Activity {
         l.pairShadowKnee = (float) o.optDouble("psk", -1.0);
         l.pairShadowRoom = (float) o.optDouble("psr", 0.0);
         l.dateOn = o.optBoolean("date", false);
+        l.spotOn = o.optBoolean("spon", false);
+        l.spotX = Math.max(0f, Math.min(1f, (float) o.optDouble("spx", 0.5)));
+        l.spotY = Math.max(0f, Math.min(1f, (float) o.optDouble("spy", 0.5)));
+        l.spotR = Math.max(0.05f, Math.min(0.60f, (float) o.optDouble("spr", 0.25)));
+        l.spotEv = Math.max(-2f, Math.min(2f, (float) o.optDouble("spev", -0.6)));
         l.fotuEv = (float) o.optDouble("ftev", 0.0);
         l.fotuHighlights = (float) o.optDouble("fthi", 0.0);
         l.fotuShadows = (float) o.optDouble("ftsh", 0.0);
@@ -2877,36 +2898,54 @@ public class MainActivity extends Activity {
         return new java.io.File(dir, "lib_" + key + ".jpg");
     }
 
+    private final java.util.concurrent.ConcurrentHashMap<String, Bitmap> pendingLibThumbs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private void persistLibThumb(Frame frame, Bitmap src) {
         if (frame == null || frame.uri == null || src == null || src.isRecycled()) return;
         final String key = frame.uri.toString();
         final java.io.File dst = libThumbFile(frame.uri);
-        final int maxEdge = 360;
-        final int w = src.getWidth(), h = src.getHeight();
-        if (w <= 0 || h <= 0) return;
-        final float scale = Math.min(1f, maxEdge / (float) Math.max(w, h));
-        final int tw = Math.max(1, Math.round(w * scale));
-        final int th = Math.max(1, Math.round(h * scale));
-        final Bitmap scaled;
-        try {
-            scaled = (tw == w && th == h)
-                    ? src.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-                    : Bitmap.createScaledBitmap(src, tw, th, true);
-        } catch (Throwable ignored) {
-            return;
-        }
-        if (scaled == null) return;
+        final boolean alreadyQueued = pendingLibThumbs.put(key, src) != null;
+        if (alreadyQueued) return;
+
         libThumbExecutor.execute(() -> {
-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
-                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out);
-            } catch (Throwable ignored) {
-            } finally {
-                if (!scaled.isRecycled()) scaled.recycle();
-            }
-            if (lrLibrary != null) {
-                runOnUiThread(() -> {
-                    if (lrLibrary != null) lrLibrary.invalidateThumb(key);
-                });
+            while (true) {
+                final Bitmap latest = pendingLibThumbs.remove(key);
+                if (latest == null || latest.isRecycled()) break;
+                Bitmap scaled = null;
+                try {
+                    final int w = latest.getWidth(), h = latest.getHeight();
+                    if (w <= 0 || h <= 0) continue;
+                    final int maxEdge = 360;
+                    final float scale = Math.min(1f, maxEdge / (float) Math.max(w, h));
+                    final int tw = Math.max(1, Math.round(w * scale));
+                    final int th = Math.max(1, Math.round(h * scale));
+                    scaled = (tw == w && th == h)
+                            ? latest.copy(android.graphics.Bitmap.Config.RGB_565, false)
+                            : Bitmap.createScaledBitmap(latest, tw, th, true);
+                    if (scaled == null) continue;
+
+                    final java.io.File tmp = new java.io.File(dst.getParentFile(), dst.getName() + ".tmp");
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out);
+                        out.getFD().sync();
+                    }
+                    if (!tmp.renameTo(dst)) {
+                        if (dst.exists()) dst.delete();
+                        tmp.renameTo(dst);
+                    }
+                    final long stamp = dst.isFile() ? dst.lastModified() : System.currentTimeMillis();
+                    final Bitmap cacheCopy = scaled.copy(android.graphics.Bitmap.Config.RGB_565, false);
+                    if (lrLibrary != null) {
+                        runOnUiThread(() -> {
+                            if (lrLibrary != null) lrLibrary.putLiveThumb(key, cacheCopy, stamp);
+                        });
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (scaled != null && !scaled.isRecycled()) scaled.recycle();
+                }
+                if (!pendingLibThumbs.containsKey(key)) break;
             }
         });
     }
@@ -2963,23 +3002,34 @@ public class MainActivity extends Activity {
     private void enterEditorFromLibrary() {
         if (!libraryOpen) return;
         libraryOpen = false;
+        if (!landscapeMode) {
+            final String drawerPref = getSharedPreferences("ui", MODE_PRIVATE)
+                    .getString("default_drawer", "collapsed");
+            if ("expanded".equals(drawerPref)) {
+                setPanelCollapsed(false);
+            } else if ("collapsed".equals(drawerPref)) {
+                setPanelCollapsed(true);
+            }
+        }
         if (editorRoot != null) {
             editorRoot.setVisibility(View.VISIBLE);
             editorRoot.animate().cancel();
             editorRoot.setAlpha(0f);
-            editorRoot.setScaleX(0.97f);
-            editorRoot.setScaleY(0.97f);
+            editorRoot.setScaleX(0.975f);
+            editorRoot.setScaleY(0.975f);
             editorRoot.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                    .setDuration(240).setInterpolator(LrAnim.EASE_DECEL).start();
+                    .setDuration(220).setInterpolator(LrAnim.EASE_EMPHASIZED).start();
         }
         if (lrLibrary != null) {
             lrLibrary.animate().cancel();
-            lrLibrary.animate().alpha(0f).setDuration(200).withEndAction(() -> {
+            lrLibrary.animate().alpha(0f).setDuration(180).withEndAction(() -> {
                 if (libraryOpen) return;
                 lrLibrary.setVisibility(View.GONE);
                 lrLibrary.setAlpha(1f);
             }).start();
         }
+        syncLocalOverlay();
+        refreshEditorPhotoPill();
         syncRoomBars();
     }
 
@@ -4348,23 +4398,14 @@ public class MainActivity extends Activity {
      * motion has to be as well.
      */
     private void showBottomSheet(android.app.Dialog dialog, View sheet) {
-        // **The travel is the point.** 640 dp over 360 ms on a curve that has
-        // covered 89 % of it by the time the sheet is visibly in place; it also
-        // rises out of 60 % alpha, so the last frames are the only fully solid
-        // ones. That is the difference between "a sheet rose from the edge" and
-        // "a panel was always there".
         if (!arrivalAnim()) { dialog.show(); fixTypefaces(sheet); return; }
-        sheet.setTranslationY(dp(640));
-        sheet.setAlpha(0.6f);
+        sheet.setTranslationY(dp(96));
+        sheet.setAlpha(0f);
         dialog.show();
-        // **The sweep the platform dialogs already get.** `showThemed` has run
-        // `fixTypefaces` on its window since 1.6.0; a bottom sheet is shown by
-        // this method instead, so anything the platform built inside one -- an
-        // EditText, a title, a button -- kept the ROM's face.
         fixTypefaces(sheet);
         sheet.animate().translationY(0f).alpha(1f)
-                .setDuration(MS_SHEET)
-                .setInterpolator(EASE_OUT)
+                .setDuration(LrAnim.MS_SHEET)
+                .setInterpolator(LrAnim.EASE_EMPHASIZED)
                 .start();
     }
 
@@ -14306,6 +14347,19 @@ public class MainActivity extends Activity {
                 requestLivePreview();
             }
         });
+        localSpotOverlay.setOnSpotRadiusListener((nr, finished) -> {
+            spotR = nr;
+            refreshLocalPanel();
+            if (finished) {
+                if (uiReady && session != null) {
+                    showingOriginal = false;
+                    setOriginalVisual(false);
+                    renderImage();
+                }
+            } else {
+                requestLivePreview();
+            }
+        });
         localSpotOverlay.setVisibility(View.GONE);
         stage.addView(localSpotOverlay, new android.widget.FrameLayout.LayoutParams(-1, -1));
 
@@ -15456,11 +15510,26 @@ public class MainActivity extends Activity {
         word.setLetterSpacing(-0.03f);
         word.setSingleLine(true);
         brand.addView(word);
-        TextView version = label("v" + UpdateCheck.versionName(this), 7.5f, LrTheme.TEXT_SECONDARY, tfBody);
-        LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(-2, -2);
-        versionLp.leftMargin = dp(5);
-        versionLp.topMargin = dp(1);
-        brand.addView(version, versionLp);
+
+        editorPhotoPill = label("", 10.5f, LrTheme.TEXT_PRIMARY, tfBody);
+        weight(editorPhotoPill, 500);
+        editorPhotoPill.setFontFeatureSettings("tnum");
+        editorPhotoPill.setSingleLine(true);
+        editorPhotoPill.setGravity(android.view.Gravity.CENTER);
+        editorPhotoPill.setPadding(dp(9), dp(3), dp(9), dp(3));
+        editorPhotoPill.setBackground(LrTheme.roundRectStroke(
+                LrTheme.PILL_DARK, LrTheme.PILL_STROKE, Math.max(1, dp(1)), dp(12)));
+        editorPhotoPill.setVisibility(View.GONE);
+        editorPhotoPill.setContentDescription("快速切换照片");
+        editorPhotoPill.setOnClickListener(v -> {
+            LrTheme.tick(v);
+            showQuickFilmstripSheet();
+        });
+        LrAnim.attachPressFeedback(editorPhotoPill);
+        LinearLayout.LayoutParams photoPillLp = new LinearLayout.LayoutParams(-2, dp(24));
+        photoPillLp.leftMargin = dp(8);
+        brand.addView(editorPhotoPill, photoPillLp);
+
         top.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         undoPill = new android.widget.ImageView(this);
@@ -15470,7 +15539,7 @@ public class MainActivity extends Activity {
         undoPill.setBackground(LrTheme.rippleCircle(LrTheme.RIPPLE));
         undoPill.setContentDescription("撤销");
         undoPill.setVisibility(View.GONE);
-        undoPill.setOnClickListener(v -> undoStep());
+        undoPill.setOnClickListener(v -> { LrTheme.tick(v); undoStep(); });
         LrAnim.attachPressFeedback(undoPill);
         LinearLayout.LayoutParams undoLp = new LinearLayout.LayoutParams(dp(38), dp(38));
         undoLp.rightMargin = dp(2);
@@ -15482,28 +15551,31 @@ public class MainActivity extends Activity {
                 LrTheme.PILL_DARK, LrTheme.PILL_STROKE, Math.max(1, dp(1)), dp(14)));
         sharePill.setPadding(dp(11), 0, dp(11), 0);
         sharePill.setVisibility(View.GONE);
-        sharePill.setOnClickListener(v -> shareLastExport());
+        sharePill.setOnClickListener(v -> { LrTheme.tick(v); shareLastExport(); });
         LrAnim.attachPressFeedback(sharePill);
         LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(-2, dp(28));
         shareLp.rightMargin = dp(4);
         top.addView(sharePill, shareLp);
 
         final android.widget.ImageView export = LrIcons.iconButton(
-                this, LrIcons.EXPORT, 38, 20, LrTheme.ON_CANVAS, "导出", v -> showExportDialog());
+                this, LrIcons.EXPORT, 38, 20, LrTheme.ON_CANVAS, "导出", v -> {
+                    LrTheme.tick(v);
+                    showExportDialog();
+                });
         LinearLayout.LayoutParams exportLp = new LinearLayout.LayoutParams(dp(38), dp(38));
         exportLp.rightMargin = dp(2);
         top.addView(export, exportLp);
 
         final android.widget.ImageView moreBtn = LrIcons.iconButton(
-                this, LrIcons.MORE, 38, 20, LrTheme.ON_CANVAS, "设置", v -> {
-                    try {
-                        markFile("settings tap open=" + settingsOpen
-                                + " stage=" + (settingsCorner != null)
-                                + " parent=" + (settingsScreen == null ? "none"
-                                        : settingsScreen.getParent() != null));
-                    } catch (Throwable ignored) { }
-                    showSettings();
+                this, LrIcons.MORE, 38, 20, LrTheme.ON_CANVAS, "快捷操作与设置", v -> {
+                    LrTheme.tick(v);
+                    showEditorMoreMenu();
                 });
+        moreBtn.setOnLongClickListener(v -> {
+            LrTheme.tick(v);
+            showSettings();
+            return true;
+        });
         top.addView(moreBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
 
         stage.addView(top, new android.widget.FrameLayout.LayoutParams(-1, dp(56), android.view.Gravity.TOP));
@@ -16127,6 +16199,11 @@ public class MainActivity extends Activity {
         look.pairShadowKnee = pairShadowKnee;
         look.pairShadowRoom = pairShadowRoom;
         look.dateOn = dateOn;
+        look.spotOn = spotOn;
+        look.spotX = spotX;
+        look.spotY = spotY;
+        look.spotR = spotR;
+        look.spotEv = spotEv;
         look.fotuEv = fotuEv;
         look.fotuHighlights = fotuHighlights;
         look.fotuShadows = fotuShadows;
@@ -16384,6 +16461,11 @@ public class MainActivity extends Activity {
         pairShadowKnee = look.pairShadowKnee;
         pairShadowRoom = look.pairShadowRoom;
         dateOn = look.dateOn;
+        spotOn = look.spotOn;
+        spotX = look.spotX;
+        spotY = look.spotY;
+        spotR = look.spotR <= 0f ? 0.25f : look.spotR;
+        spotEv = look.spotEv;
         fotuEv = look.fotuEv;
         fotuHighlights = look.fotuHighlights;
         fotuShadows = look.fotuShadows;
@@ -16449,6 +16531,7 @@ public class MainActivity extends Activity {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             for (Runnable r : fotuRefreshers) r.run();
             refreshFotuPush();
+            refreshLocalPanel();
         }
         setBarProgress(edgeFogBar, 0.0f, 4f, edgeFog);
         setBarProgress(edgeLeaksBar, 0.0f, 4f, edgeLeaks);
@@ -16473,7 +16556,6 @@ public class MainActivity extends Activity {
         refreshFormatFoot();
         refreshPaperLabel();
         refreshViewLock();
-        refreshLocalPanel();
         // **The look's film may belong to the other engine.** A preset carries
         // a film; if that film is developed by the engine the shelf is not on,
         // the switch has to say so and every preview has to be re-rendered --
@@ -16590,6 +16672,11 @@ public class MainActivity extends Activity {
         look.overscanOn = false;
         look.overscanFormat = "135";
         look.dateOn = false;
+        look.spotOn = false;
+        look.spotX = 0.5f;
+        look.spotY = 0.5f;
+        look.spotR = 0.25f;
+        look.spotEv = -0.6f;
         // fotufilm's controls are per frame as well.
         //
         // **`new Look()` holds 0 for every one of them, and 0 is not neutral for
@@ -17478,9 +17565,232 @@ public class MainActivity extends Activity {
         saveSessionState();
     }
 
+    private TextView editorPhotoPill;
+    private Look copiedLookClipboard;
+
+    private void refreshEditorPhotoPill() {
+        if (editorPhotoPill == null) return;
+        final int n = frames.size();
+        if (n <= 1 || libraryOpen) {
+            editorPhotoPill.setVisibility(View.GONE);
+            return;
+        }
+        final int pos = Math.max(0, Math.min(n - 1, currentFrame)) + 1;
+        editorPhotoPill.setText(pos + " / " + n + " \u25be");
+        editorPhotoPill.setVisibility(View.VISIBLE);
+    }
+
+    private void stepEditorPhoto(int delta) {
+        if (batchExportRunning) {
+            showInAppToast("批量导出中，等它跑完再换图");
+            return;
+        }
+        final int n = frames.size();
+        if (n <= 1) return;
+        final int next = (Math.max(0, currentFrame) + delta + n) % n;
+        LrTheme.tick(editorPhotoPill);
+        reopenFrame(next);
+    }
+
+    private void showQuickFilmstripSheet() {
+        if (frames.isEmpty()) return;
+        if (batchExportRunning) {
+            showInAppToast("批量导出中，等它跑完再换图");
+            return;
+        }
+        final android.app.Dialog dialog = new android.app.Dialog(this);
+        final LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
+
+        final View cap = new View(this);
+        cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
+        final LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        capLp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        capLp.topMargin = dp(10);
+        capLp.bottomMargin = dp(2);
+        sheet.addView(cap, capLp);
+
+        final LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(18), 0, dp(12), 0);
+        final TextView title = label("快速切图 · " + (currentFrame + 1) + " / " + frames.size(),
+                13.5f, LrTheme.TEXT_PRIMARY, tfHan);
+        weight(title, 500);
+        head.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        final TextView prevBtn = label("‹ 上一张", 11.5f, LrTheme.ACCENT, tfHan);
+        prevBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        prevBtn.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, dp(8)));
+        prevBtn.setOnClickListener(v -> { dialog.dismiss(); stepEditorPhoto(-1); });
+        head.addView(prevBtn);
+
+        final TextView nextBtn = label("下一张 ›", 11.5f, LrTheme.ACCENT, tfHan);
+        nextBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        nextBtn.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, dp(8)));
+        nextBtn.setOnClickListener(v -> { dialog.dismiss(); stepEditorPhoto(1); });
+        head.addView(nextBtn);
+        sheet.addView(head, new LinearLayout.LayoutParams(-1, dp(46)));
+
+        final HorizontalScrollView stripScroll = new HorizontalScrollView(this);
+        stripScroll.setHorizontalScrollBarEnabled(false);
+        stripScroll.setClipToPadding(false);
+        stripScroll.setPadding(dp(16), dp(6), dp(16), dp(18));
+
+        final LinearLayout stripRow = new LinearLayout(this);
+        stripRow.setOrientation(LinearLayout.HORIZONTAL);
+        View activeTile = null;
+        for (int i = 0; i < frames.size(); ++i) {
+            final int idx = i;
+            final Frame f = frames.get(i);
+            final boolean active = i == currentFrame;
+            final android.widget.FrameLayout card = new android.widget.FrameLayout(this);
+            card.setBackground(LrTheme.roundRectStroke(
+                    LrTheme.BG_CARD,
+                    active ? LrTheme.ACCENT : LrTheme.BORDER,
+                    Math.max(1, dp(active ? 2f : 1f)),
+                    dp(8)));
+            card.setPadding(dp(2), dp(2), dp(2), dp(2));
+
+            final ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            if (f.thumb != null && !f.thumb.isRecycled()) {
+                iv.setImageBitmap(f.thumb);
+            }
+            card.addView(iv, new android.widget.FrameLayout.LayoutParams(-1, -1));
+
+            if (hasFrameEdited(f)) {
+                final View dot = new View(this);
+                dot.setBackground(LrTheme.oval(LrTheme.ACCENT, 0xFF0B0B0D, Math.max(1, dp(1))));
+                final android.widget.FrameLayout.LayoutParams dlp =
+                        new android.widget.FrameLayout.LayoutParams(dp(7), dp(7),
+                                android.view.Gravity.BOTTOM | android.view.Gravity.START);
+                dlp.leftMargin = dp(4);
+                dlp.bottomMargin = dp(4);
+                card.addView(dot, dlp);
+            }
+
+            card.setOnClickListener(v -> {
+                LrTheme.tick(v);
+                dialog.dismiss();
+                reopenFrame(idx);
+            });
+            LrAnim.attachPressFeedback(card);
+            final LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(68), dp(68));
+            if (i < frames.size() - 1) clp.rightMargin = dp(8);
+            stripRow.addView(card, clp);
+            if (active) activeTile = card;
+        }
+        stripScroll.addView(stripRow, new android.widget.FrameLayout.LayoutParams(-2, -2));
+        sheet.addView(stripScroll, new LinearLayout.LayoutParams(-1, -2));
+
+        final View scrollTarget = activeTile;
+        if (scrollTarget != null) {
+            stripScroll.post(() -> {
+                final int cx = scrollTarget.getLeft() + scrollTarget.getWidth() / 2 - stripScroll.getWidth() / 2;
+                stripScroll.scrollTo(Math.max(0, cx), 0);
+            });
+        }
+
+        dialog.setContentView(sheet);
+        dialog.setCanceledOnTouchOutside(true);
+        showBottomSheet(dialog, sheet);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            dialog.getWindow().setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            dialog.getWindow().setGravity(android.view.Gravity.BOTTOM);
+            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            dialog.getWindow().setDimAmount(0.55f);
+        }
+    }
+
+    private void showEditorMoreMenu() {
+        final boolean hasPhoto = currentFrame >= 0 && currentFrame < frames.size();
+        final boolean canPaste = hasPhoto && copiedLookClipboard != null;
+        final String copyLabel = hasPhoto ? "复制当前调色参数" : "复制当前调色参数（需先打开照片）";
+        final String pasteLabel = copiedLookClipboard != null
+                ? ("粘贴调色参数" + (copiedLookClipboard.filmStock != null
+                        ? (" · " + stockDisplay(copiedLookClipboard.filmStock)) : ""))
+                : "粘贴调色参数（剪贴板为空）";
+        final String[] items = new String[]{
+                copyLabel,
+                pasteLabel,
+                "将当前调色套用到多张照片…",
+                "预设库与保存预设…",
+                histogramOn ? "隐藏左上角直方图" : "显示左上角直方图",
+                "导入更多照片…",
+                "应用设置…"
+        };
+        showActionSheet("编辑器快捷菜单", "提示：长按右上角「⋯」也可直接进入应用设置。", items, which -> {
+            switch (which) {
+                case 0: {
+                    if (!hasPhoto) {
+                        showInAppToast("请先打开一张照片再复制参数");
+                        return;
+                    }
+                    saveLookIntoFrames();
+                    copiedLookClipboard = lookFromJson(lookToJson(captureLook()));
+                    LrTheme.tick(editorTopBar);
+                    showInAppToast("已复制当前调色参数");
+                    break;
+                }
+                case 1: {
+                    if (!canPaste) {
+                        showInAppToast(hasPhoto ? "还没有复制过调色参数" : "请先打开一张照片");
+                        return;
+                    }
+                    applyLook(lookFromJson(lookToJson(copiedLookClipboard)));
+                    applyParams();
+                    showingOriginal = false;
+                    setOriginalVisual(false);
+                    saveLookIntoFrames();
+                    saveSessionState();
+                    scheduleUndo();
+                    if (isFotuStock(filmStock)) renderFotu();
+                    else if (session != null) renderImage();
+                    LrTheme.tick(editorTopBar);
+                    showInAppToast("已粘贴调色参数");
+                    break;
+                }
+                case 2: {
+                    if (currentFrame >= 0 && currentFrame < frames.size()) {
+                        saveLookIntoFrames();
+                        showApplyLookSheet(currentFrame);
+                    } else {
+                        showInAppToast("需要至少两张照片才能批量套用");
+                    }
+                    break;
+                }
+                case 3:
+                    showPresetsPanel();
+                    break;
+                case 4:
+                    histogramOn = !histogramOn;
+                    getSharedPreferences("ui", MODE_PRIVATE).edit()
+                            .putBoolean("histogram", histogramOn).apply();
+                    if (histogram != null) {
+                        histogram.setVisibility(histogramOn ? View.VISIBLE : View.GONE);
+                    }
+                    showInAppToast(histogramOn ? "已显示直方图" : "已隐藏直方图");
+                    break;
+                case 5:
+                    showImportMenu();
+                    break;
+                case 6:
+                    showSettings();
+                    break;
+                default:
+                    break;
+            }
+        });
+    }
+
     /** One chip per opened frame, newest at the right, the open one ringed. */
     private void rebuildFrameChips() {
         refreshLiveBadge();
+        refreshEditorPhotoPill();
         if (thumbStrip == null) return;
         thumbStrip.removeAllViews();
         for (int i = 0; i < frames.size(); ++i) {
@@ -17735,15 +18045,15 @@ public class MainActivity extends Activity {
         // two-finger gesture on every screen -- including the light table's, whose
         // zoom therefore never saw a single move ("放大缩小不起效"). The desk gets
         // its events untouched.
-        if (lightTable != null && lightTable.getVisibility() == View.VISIBLE) {
+        if (libraryOpen || settingsOpen || negMode || curveStage != null
+                || (lightTable != null && lightTable.getVisibility() == View.VISIBLE)) {
+            if (canvasPinching) {
+                canvasPinching = false;
+                endTwist();
+            }
             return super.dispatchTouchEvent(ev);
         }
-        // **Two fingers is the whole condition, on every event.** The first
-        // version only armed the pinch on ACTION_POINTER_DOWN and relied on
-        // that one event having been seen; the status bar proved it was, but
-        // nothing after it moved the picture. Re-arming on any two-finger
-        // event removes the state machine from the path entirely.
-        if (compare != null && ev.getPointerCount() >= 2) {
+        if (compare != null && ev.getPointerCount() >= 2 && (canvasPinching || overCanvas(ev))) {
             final int action = ev.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_POINTER_UP
                     || action == android.view.MotionEvent.ACTION_UP
@@ -17930,7 +18240,9 @@ public class MainActivity extends Activity {
         shelfExpanded = on;
         refreshShelfChevrons();
         if (on) {
-            if (!shelfCollapsed && !frames.isEmpty() && shelfFold < 0.18f) {
+            final boolean photoStripVisible = landscapeMode
+                    && sourceBar != null && sourceBar.getVisibility() == View.VISIBLE;
+            if (photoStripVisible && !shelfCollapsed && !frames.isEmpty() && shelfFold < 0.18f) {
                 // 是我替用户把它收起来的 —— 记下来，收起胶片栏时要还回去。
                 autoCollapsedPhotoBar = true;
                 shelfFoldChain = this::openShelfNow;
@@ -22762,10 +23074,10 @@ public class MainActivity extends Activity {
                 // The darkroom's own two moves, as numbers: where on the print,
                 // how big, and how many stops. They live in the view layer, so
                 // they cost a re-read of the frame, not a re-develop.
-                knob("局部 · 位置 X", "LX", 0.0f, 1.0f, v -> spotX = v, () -> spotX, false, 0.5f);
-                knob("局部 · 位置 Y", "LY", 0.0f, 1.0f, v -> spotY = v, () -> spotY, false, 0.5f);
-                knob("局部 · 大小",   "LR", 0.05f, 0.60f, v -> spotR = v, () -> spotR, false, 0.25f);
-                knob("局部 · 曝光",   "LE", -2.0f, 2.0f, v -> spotEv = v, () -> spotEv, false, -0.6f);
+                knob("局部 · 位置 X", "LX", 0.0f, 1.0f, v -> { spotX = v; syncLocalOverlay(); }, () -> spotX, false, 0.5f);
+                knob("局部 · 位置 Y", "LY", 0.0f, 1.0f, v -> { spotY = v; syncLocalOverlay(); }, () -> spotY, false, 0.5f);
+                knob("局部 · 大小",   "LR", 0.05f, 0.60f, v -> { spotR = v; syncLocalOverlay(); }, () -> spotR, false, 0.25f);
+                knob("局部 · 曝光",   "LE", -2.0f, 2.0f, v -> { spotEv = v; syncLocalOverlay(); }, () -> spotEv, false, -0.6f);
         knob("颗粒",       "G",  0.0f,  2.0f,   v -> grainAmount = v,     () -> grainAmount, true, 1.0f);
         knob("光晕",       "○",  0.0f,  4.0f,   v -> halationAmount = v,  () -> halationAmount, true, 1.0f);
         knob("光晕增强",   "+",  0.0f,  8.0f,   v -> halationBoost = v,   () -> halationBoost, true, 0f);
@@ -23468,10 +23780,51 @@ public class MainActivity extends Activity {
             }
         }), new LinearLayout.LayoutParams(-1, dp(42)));
 
-        final TextView note = label("开启后可直接在照片上拖动圆心定位 · 双击滑块复位",
+        final TextView note = label("拖圆心移动 · 拖圆环四点调半径 · 双击圆心居中 · 双击滑块复位",
                 10f, LrTheme.TEXT_SECONDARY, tfHan);
-        note.setPadding(0, 0, 0, dp(8));
+        note.setPadding(0, 0, 0, dp(6));
         body.addView(note);
+
+        // Quick Lightroom-style darkroom radial presets
+        final LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.setPadding(0, 0, 0, dp(8));
+        final String[] presetNames = {"中心提亮", "主体聚光", "天空压暗"};
+        final float[][] presetVals = {
+                {0.50f, 0.50f, 0.32f, 0.65f},
+                {0.50f, 0.46f, 0.24f, -0.75f},
+                {0.50f, 0.16f, 0.42f, -0.85f}
+        };
+        for (int i = 0; i < presetNames.length; ++i) {
+            final float[] pv = presetVals[i];
+            final TextView chip = label(presetNames[i], 10.5f, LrTheme.TEXT_PRIMARY, tfHan);
+            chip.setGravity(android.view.Gravity.CENTER);
+            chip.setBackground(LrTheme.rippleRoundRectStroke(
+                    LrTheme.BG_CARD, LrTheme.BORDER, Math.max(1, dp(1)), LrTheme.RIPPLE, dp(14)));
+            chip.setPadding(dp(10), dp(5), dp(10), dp(5));
+            chip.setOnClickListener(v -> {
+                LrTheme.tick(v);
+                spotOn = true;
+                spotX = pv[0];
+                spotY = pv[1];
+                spotR = pv[2];
+                spotEv = pv[3];
+                if (spotMark != null) spotMark.setLit(true);
+                refreshLocalPanel();
+                applyParams();
+                scheduleUndo();
+                if (uiReady && session != null) {
+                    showingOriginal = false;
+                    setOriginalVisual(false);
+                    renderImage();
+                }
+            });
+            LrAnim.attachPressFeedback(chip);
+            final LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(30), 1f);
+            if (i < presetNames.length - 1) clp.rightMargin = dp(6);
+            presetRow.addView(chip, clp);
+        }
+        body.addView(presetRow, new LinearLayout.LayoutParams(-1, -2));
 
         localRefreshers.clear();
         adjustRow(body, "曝光档位", -2.0f, 2.0f, () -> spotEv, v -> {
@@ -26495,7 +26848,8 @@ public class MainActivity extends Activity {
     private void buildFramePage() {
         framePage = new LinearLayout(this);
         framePage.setOrientation(LinearLayout.VERTICAL);
-        framePage.addView(pageHead("画框 / FRAME"), new LinearLayout.LayoutParams(-1, dp(38)));
+        framePage.addView(sectionHead("FRAME / 画框模板", this::resetFramePageOnly),
+                new LinearLayout.LayoutParams(-1, dp(38)));
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         TextView note = label("模板自带尺寸和窗口：照片裁进窗口，装饰压在照片上。"
@@ -26638,7 +26992,8 @@ public class MainActivity extends Activity {
     private void buildPrintFramePage() {
         pfPage = new LinearLayout(this);
         pfPage.setOrientation(LinearLayout.VERTICAL);
-        pfPage.addView(pageHead("印刷边框 / PRINT FRAME"), new LinearLayout.LayoutParams(-1, dp(38)));
+        pfPage.addView(sectionHead("PRINT FRAME / 印刷边框", this::resetPfPageOnly),
+                new LinearLayout.LayoutParams(-1, dp(38)));
 
         TextView note = label("画面冲出来之后再放到材料上 —— 不重采样、不改色彩。"
                 + "「相纸」是印出来那张纸的白边，「片夹边」是暗房把片夹锉宽留下的黑线，"
@@ -26712,7 +27067,8 @@ public class MainActivity extends Activity {
 
         edgePage = new LinearLayout(this);
         edgePage.setOrientation(LinearLayout.VERTICAL);
-        edgePage.addView(pageHead("片边 / REBATE"), new LinearLayout.LayoutParams(-1, dp(38)));
+        edgePage.addView(sectionHead("REBATE / 胶片片边", this::resetOverscanPage),
+                new LinearLayout.LayoutParams(-1, dp(38)));
         edgeFotuNote = label("fotufilm：135 / 120 的十个片门走的是同一个片边 —— 雾、漏光、齿孔、厂标、DX、日期都生效，和画面一起过颗粒与相纸；Super 35 / 16mm / Super 8 / 4×5 / Instax 那七个是印刷画框，另一套。", 7.5f, UI_MUTED, tfHan);
         edgeFotuNote.setPadding(dp(2), 0, dp(2), dp(6));
         edgeFotuNote.setVisibility(View.GONE);
@@ -26917,7 +27273,8 @@ public class MainActivity extends Activity {
 
         datePage = new LinearLayout(this);
         datePage.setOrientation(LinearLayout.VERTICAL);
-        datePage.addView(pageHead("日期水印 / DATE BACK"), new LinearLayout.LayoutParams(-1, dp(38)));
+        datePage.addView(sectionHead("DATE BACK / 日期水印", this::resetDatePage),
+                new LinearLayout.LayoutParams(-1, dp(38)));
         dateMark = new Square(this, UI_BLUE, uiToggleOff());
         dateRow = toggleRow("开启日期水印", dateMark, () -> dateOn, on -> {
             dateOn = on;
@@ -27450,19 +27807,76 @@ public class MainActivity extends Activity {
         final android.widget.FrameLayout box = new android.widget.FrameLayout(this);
         box.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
         final View pill = new View(this);
-        pill.setBackground(LrTheme.roundRect(0x44FFFFFF, dp(2)));
+        pill.setBackground(LrTheme.roundRect(0x4DFFFFFF, dp(2)));
         box.addView(pill, new android.widget.FrameLayout.LayoutParams(
                 dp(36), dp(3.5f), android.view.Gravity.CENTER));
         box.setClickable(true);
-        box.setContentDescription("收起参数面板");
-        box.setOnClickListener(v -> {
-            if (!landscapeMode && !panelCollapsed) setPanelCollapsed(true);
+        box.setContentDescription("下拉或轻点收起参数面板");
+        box.setOnTouchListener(new View.OnTouchListener() {
+            private float downRawY;
+            private long downMs;
+            private boolean draggingDrawer;
+
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                if (landscapeMode || panelCollapsed || panelHolder == null) return false;
+                switch (ev.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        downRawY = ev.getRawY();
+                        downMs = android.os.SystemClock.uptimeMillis();
+                        draggingDrawer = false;
+                        pill.animate().cancel();
+                        pill.animate().scaleX(1.18f).alpha(0.95f).setDuration(90).start();
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE: {
+                        final float dy = ev.getRawY() - downRawY;
+                        if (!draggingDrawer && Math.abs(dy) > dp(6)) {
+                            draggingDrawer = true;
+                        }
+                        if (draggingDrawer) {
+                            final float clamped = Math.max(0f, dy);
+                            panelHolder.setTranslationY(clamped * 0.65f);
+                            final float h = Math.max(dp(120), panelHolder.getHeight());
+                            panelHolder.setAlpha(Math.max(0.35f, 1f - (clamped / h) * 0.7f));
+                        }
+                        return true;
+                    }
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL: {
+                        pill.animate().cancel();
+                        pill.animate().scaleX(1f).alpha(1f).setDuration(140).start();
+                        final boolean cancel = ev.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL;
+                        final float dy = ev.getRawY() - downRawY;
+                        final long dt = Math.max(1L, android.os.SystemClock.uptimeMillis() - downMs);
+                        final float velDpPerSec = (dy / Math.max(1f, getResources().getDisplayMetrics().density))
+                                * (1000f / dt);
+                        if (!cancel && (!draggingDrawer || dy > dp(34) || velDpPerSec > 360f)) {
+                            panelHolder.setTranslationY(0f);
+                            panelHolder.setAlpha(1f);
+                            LrTheme.tick(box);
+                            setPanelCollapsed(true);
+                        } else {
+                            panelHolder.animate().translationY(0f).alpha(1f)
+                                    .setDuration(160).setInterpolator(LrAnim.EASE_DECEL).start();
+                        }
+                        draggingDrawer = false;
+                        return true;
+                    }
+                    default:
+                        return false;
+                }
+            }
         });
         return box;
     }
 
     private View buildTabs() {
         lrBottomBar = new LrBottomBar(this, tfHan, this::onTabClicked);
+        lrBottomBar.setOnSwipeUpExpandListener(() -> {
+            if (!landscapeMode && panelCollapsed) {
+                setPanelCollapsed(false);
+            }
+        });
         return lrBottomBar;
     }
 
@@ -29588,9 +30002,37 @@ public class MainActivity extends Activity {
                 });
     }
 
+    private void resetPfPageOnly() {
+        pfKind = "none";
+        pfCamera = "panoramic";
+        pfFrames = 1;
+        pfMargin = 3f;
+        pfFx = 0f;
+        pfFy = 0f;
+        refreshPfRows();
+        refreshEdgeCards();
+        onEdgeChanged();
+    }
+
+    private void resetFramePageOnly() {
+        frameTemplate = "";
+        FrameTemplate.forget();
+        refreshFrameRows();
+        refreshEdgeCards();
+        schedulePersist();
+        if (filmStock == null || showingOriginal) return;
+        if (isFotuStock(filmStock)) {
+            if (lastFotuPlain != null) recomposeFotu(); else renderFotu();
+        } else if (session != null) {
+            renderImage();
+        }
+    }
+
     private void resetEdgePanel() {
         if (edgePageIndex == 0) { resetOverscanPage(); return; }
         if (edgePageIndex == 1) { resetDatePage(); return; }
+        if (edgePageIndex == 2) { resetPfPageOnly(); return; }
+        if (edgePageIndex == 3) { resetFramePageOnly(); return; }
         resetOverscanPage();
         resetDatePage();
     }
@@ -31187,7 +31629,6 @@ public class MainActivity extends Activity {
             openEdgePage(edgePageIndex >= 0 ? edgePageIndex : 0);
             refreshEdgeGroups();
         }
-        else if (edgePageIndex >= 0) openEdgePage(-1);
         if (cropOverlay != null) {
             cropOverlay.setVisibility(active == 4 && composeSubPage == 0 && !panelCollapsed
                     ? View.VISIBLE : View.GONE);
@@ -31441,7 +31882,8 @@ public class MainActivity extends Activity {
      * mean the same thing at every preview size.
      */
     private boolean onCanvasTouch(android.view.View v, android.view.MotionEvent e) {
-        if (edgePageIndex != 1 || !dateOn || !"frame".equals(datePlacement)) return false;
+        if (activeTabIndex != 5 || panelCollapsed || edgePageIndex != 1
+                || !dateOn || !"frame".equals(datePlacement)) return false;
         if (!uiReady || session == null || compare == null) return false;
         // **A pinch belongs to the canvas.** This listener sits in front of
         // `compare`, so a second finger has to be handed over explicitly or
@@ -34146,69 +34588,60 @@ public class MainActivity extends Activity {
         uiRoot.addView(stage, lp);
     }
 
-    /** 打开：把设置页搬进 stage，三块从左上角长满屏幕。 */
+    /** 打开：Lightroom 风格平滑侧滑推入转场（220ms），替代原版克莱因蓝/橙色块擦除。 */
     private void openSettingsCorner() {
         if (uiRoot == null || settingsScreen == null) return;
-        // Motion off: the page is simply there (it is already visible and
-        // opaque by the time this is called).
-        // **But a stage left over from an interrupted run has to go first.**
-        // `CornerSwitch` swallows every touch (`onInterceptTouchEvent` is always
-        // true); if one was still sitting on `uiRoot` the page was visible and
-        // nothing on the screen could be tapped -- reported as 「关闭动画后点不出
-        // 设置了」, with the settings page itself never appearing.
+        if (settingsCorner != null) finishSettingsCorner(false, false);
+        settingsScreen.animate().cancel();
         if (!arrivalAnim()) {
-            if (settingsCorner != null) finishSettingsCorner(false, false);
+            settingsScreen.setAlpha(1f);
+            settingsScreen.setTranslationX(0f);
+            syncRoomBars();
             return;
         }
-        final CornerSwitch stage = new CornerSwitch(this, LT_KLEIN, CORNER_ORANGE, UI_PAPER);
-        uiRoot.removeView(settingsScreen);
-        stage.addView(settingsScreen, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        attachCornerStage(stage);
-        settingsCorner = stage;
-        stage.play(true, () -> {
-            if (settingsCorner == stage) finishSettingsCorner(false, true);
-        });
+        settingsScreen.setAlpha(0f);
+        settingsScreen.setTranslationX(dp(28));
+        settingsScreen.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(220)
+                .setInterpolator(LrAnim.EASE_EMPHASIZED)
+                .withEndAction(this::syncRoomBars)
+                .start();
     }
 
-    /** 关闭：页面先缩回左上角，然后深色，最后蓝色 —— 房间就是这么露出来的。 */
+    /** 关闭：Lightroom 风格平滑向右退场（170ms）。 */
     private void closeSettingsCorner() {
+        if (settingsCorner != null) {
+            finishSettingsCorner(false, false);
+        }
+        if (settingsScreen == null) {
+            syncRoomBars();
+            return;
+        }
+        settingsScreen.animate().cancel();
         if (!arrivalAnim()) {
-            // **Through the finish, not around it.** Setting the page `GONE`
-            // directly left it inside the stage when a transition had been cut
-            // short, and a discarded stage on `uiRoot` eats every touch: the
-            // settings page could not be opened again until the app was
-            // restarted. `finishSettingsCorner` puts the page back in `uiRoot`
-            // and removes the stage in the same message.
-            if (settingsCorner != null) {
-                finishSettingsCorner(true, true);
-                return;
-            }
-            if (settingsScreen != null) settingsScreen.setVisibility(View.GONE);
+            settingsScreen.setVisibility(View.GONE);
+            settingsScreen.setAlpha(1f);
+            settingsScreen.setTranslationX(0f);
             syncRoomBars();
             return;
         }
-        if (uiRoot == null || settingsScreen == null) {
-            if (settingsScreen != null) settingsScreen.setVisibility(View.GONE);
-            syncRoomBars();
-            return;
-        }
-        final CornerSwitch stage = new CornerSwitch(this, LT_KLEIN, CORNER_ORANGE, UI_PAPER);
-        uiRoot.removeView(settingsScreen);
-        stage.addView(settingsScreen, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        attachCornerStage(stage);
-        settingsCorner = stage;
-        stage.play(false, () -> {
-            if (settingsCorner == stage) finishSettingsCorner(true, false);
-        });
+        settingsScreen.animate()
+                .alpha(0f)
+                .translationX(dp(28))
+                .setDuration(170)
+                .setInterpolator(LrAnim.EASE_STANDARD)
+                .withEndAction(() -> {
+                    if (settingsOpen) return;
+                    settingsScreen.setVisibility(View.GONE);
+                    settingsScreen.setAlpha(1f);
+                    settingsScreen.setTranslationX(0f);
+                    syncRoomBars();
+                })
+                .start();
     }
 
-    /**
-     * 收尾：把设置页搬回 uiRoot（`hide` 顺手藏起来），扔掉 stage。
-     *
-     * <p>搬回来和扔掉 stage 在同一条消息里，所以中间没有一帧是空的。
-     * `syncBars` 只给「真的走到终点」的那次传 true —— 中途被
-     * {@link #closeSettings()} 收掉时，系统栏这时候变色就早了整整一秒。
-     */
     private void finishSettingsCorner(boolean hide, boolean syncBars) {
         final CornerSwitch stage = settingsCorner;
         settingsCorner = null;
@@ -34227,10 +34660,6 @@ public class MainActivity extends Activity {
                 uiRoot.setClipToPadding(true);
             }
         }
-        // **Whatever happened above, the page ends up in `uiRoot`.** It is the
-        // one thing every later `showSettings` relies on: a page parked in a
-        // detached container still answers `setVisibility(VISIBLE)` and is never
-        // drawn.
         if (settingsScreen != null && uiRoot != null
                 && settingsScreen.getParent() != uiRoot) {
             final android.view.ViewParent par = settingsScreen.getParent();
@@ -34245,24 +34674,18 @@ public class MainActivity extends Activity {
         if (syncBars) syncRoomBars();
     }
 
-    /**
-     * 预热：把设置页的视图先建出来。
-     *
-     * <p>`buildSettingsScreen()` 是四十来个 View（每个都是一次 `label()` +
-     * 字体 span）。第一次点 ☰ 的时候它和转场挤在同一个消息里，那一帧就晚了
-     * —— 用户说的「点了要等一下」。放在启动之后空闲时建好，第一次打开就只剩
-     * `fillSettings()` 的几十毫秒。
-     */
     private void warmSettingsPage() {
         if (settingsScreen != null || uiRoot == null) return;
         settingsScreen = buildSettingsScreen();
         CrashTrail.mark(this, "settings: warmed");
     }
 
+    private LinearLayout currentSettingsCard;
+
     private View buildSettingsScreen() {
         final android.widget.FrameLayout page = new android.widget.FrameLayout(this);
-        page.setBackgroundColor(UI_PAPER);
-        page.setClickable(true);          // 挡住下面那一层的手势
+        page.setBackgroundColor(LrTheme.BG_CANVAS);
+        page.setClickable(true);
 
         final LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -34270,28 +34693,35 @@ public class MainActivity extends Activity {
         final LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(6), 0, dp(10), 0);
+        head.setBackgroundColor(LrTheme.BG_BAR);
+        head.setPadding(dp(8), 0, dp(12), 0);
 
-        final TextView back = label("\u2039", 20, UI_INK, tfBody);
-        back.setGravity(android.view.Gravity.CENTER);
-        back.setBackground(settingsPress());
-        back.setContentDescription("返回");
-        back.setOnClickListener(v -> { if (settingsSection == null) closeSettings(); else showSettings(null); });
-        head.addView(back, new LinearLayout.LayoutParams(dp(44), dp(48)));
+        final android.widget.ImageView back = LrIcons.iconButton(
+                this, LrIcons.BACK, 40, 20, LrTheme.TEXT_PRIMARY, "返回", v -> {
+                    LrTheme.tick(v);
+                    if (settingsSection == null) closeSettings();
+                    else showSettings(null);
+                });
+        final LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        backLp.rightMargin = dp(4);
+        head.addView(back, backLp);
 
-        settingsTitle = mixedLabel("设置", 13f, UI_INK);
+        settingsTitle = mixedLabel("设置", 15.5f, LrTheme.TEXT_PRIMARY);
+        weight(settingsTitle, 500);
         head.addView(settingsTitle, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        settingsDone = label("完成", 9.5f, UI_BLUE, tfHan);
+        settingsDone = label("完成", 12.5f, 0xFFFFFFFF, tfHan);
+        weight(settingsDone, 500);
         settingsDone.setGravity(android.view.Gravity.CENTER);
-        settingsDone.setBackground(settingsPress());
-        settingsDone.setPadding(dp(12), 0, dp(12), dp(12));
-        settingsDone.setOnClickListener(v -> closeSettings());
-        head.addView(settingsDone, new LinearLayout.LayoutParams(-2, dp(48)));
-        column.addView(head, new LinearLayout.LayoutParams(-1, dp(52)));
+        settingsDone.setBackground(LrTheme.rippleRoundRect(LrTheme.ACCENT, LrTheme.RIPPLE, dp(16)));
+        settingsDone.setPadding(dp(16), 0, dp(16), 0);
+        settingsDone.setOnClickListener(v -> { LrTheme.tick(v); closeSettings(); });
+        LrAnim.attachPressFeedback(settingsDone);
+        head.addView(settingsDone, new LinearLayout.LayoutParams(-2, dp(32)));
+        column.addView(head, new LinearLayout.LayoutParams(-1, dp(56)));
 
         final View hair = new View(this);
-        hair.setBackgroundColor(UI_LINE);
+        hair.setBackgroundColor(LrTheme.DIVIDER);
         column.addView(hair, new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(dp(0.6f)))));
 
         settingsScroll = new ScrollView(this);
@@ -34299,7 +34729,7 @@ public class MainActivity extends Activity {
         settingsScroll.setFillViewport(true);
         settingsBody = new LinearLayout(this);
         settingsBody.setOrientation(LinearLayout.VERTICAL);
-        settingsBody.setPadding(0, 0, 0, dp(26));
+        settingsBody.setPadding(0, dp(4), 0, dp(32));
         settingsScroll.addView(settingsBody, new android.widget.FrameLayout.LayoutParams(-1, -2));
         column.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
@@ -34313,16 +34743,19 @@ public class MainActivity extends Activity {
     private void fillSettings() {
         if (settingsBody == null) return;
         final boolean root = settingsSection == null;
-        final boolean moved = !String.valueOf(settingsSection).equals(settingsFilledSection);
+        final String prevSection = settingsFilledSection;
+        final boolean moved = !String.valueOf(settingsSection).equals(prevSection);
         final int keepY = settingsScroll == null ? 0 : settingsScroll.getScrollY();
         settingsFilledSection = String.valueOf(settingsSection);
         settingsTitle.setText(mixedText(root ? "设置"
-                : "theme".equals(settingsSection) ? "外观与主题"
+                : "theme".equals(settingsSection) ? "外观与工作室配色"
                 : "lang".equals(settingsSection) ? "语言"
                 : "about".equals(settingsSection) ? "关于与诊断"
                 : "licence".equals(settingsSection) ? "开源许可" : "设置"));
         settingsDone.setVisibility(root ? View.VISIBLE : View.GONE);
+        settingsDone.setBackground(LrTheme.rippleRoundRect(LrTheme.ACCENT, LrTheme.RIPPLE, dp(16)));
         settingsBody.removeAllViews();
+        currentSettingsCard = null;
 
         if (root) fillSettingsRoot();
         else if ("theme".equals(settingsSection)) fillSettingsTheme();
@@ -34331,45 +34764,57 @@ public class MainActivity extends Activity {
         else fillSettingsLicence();
 
         final TextView foot = mixedLabel("SpektraLab Android \u00b7 "
-                + UpdateCheck.versionName(this) + " (" + UpdateCheck.versionCode(this) + ")", 7.5f, UI_MUTED);
+                + UpdateCheck.versionName(this) + " (" + UpdateCheck.versionCode(this) + ")",
+                8.5f, LrTheme.TEXT_TERTIARY);
         foot.setGravity(android.view.Gravity.CENTER);
-        foot.setPadding(0, dp(28), 0, dp(4));
+        foot.setPadding(0, dp(24), 0, dp(8));
         settingsBody.addView(foot);
 
-        // **换页回到顶部，改一行不动。** 在「驱动报告」上按一下就把页面弹回最上
-        // 面，是那种用户会以为是 bug 的小动作。
         settingsScroll.scrollTo(0, moved ? 0 : keepY);
         settingsBody.animate().cancel();
-        if (moved) {
-            settingsBody.setAlpha(0.35f);
-            settingsBody.setTranslationY(dp(8));
-            settingsBody.animate().alpha(1f).translationY(0f)
-                    .setDuration(180).setInterpolator(EASE_OUT).start();
+        settingsBody.setTranslationX(0f);
+        settingsBody.setTranslationY(0f);
+        if (moved && !"\u0000".equals(prevSection)) {
+            final int dir = root ? -1 : 1;
+            LrAnim.slideSwap(settingsBody, dir);
         } else {
             settingsBody.setAlpha(1f);
-            settingsBody.setTranslationY(0f);
         }
     }
 
     private void fillSettingsRoot() {
-        settingsGroup("外观 \u00b7 APPEARANCE");
-        settingsAdd(settingsRow("主题", null, themeValue(), true,
-                () -> showSettings("theme")));
+        settingsGroup("外观与交互 \u00b7 STUDIO & INTERACTION");
+        settingsAdd(settingsRow("工作室强调色", "实时切换 Lightroom 深色界面点缀色，无需重启",
+                themeValue(), true, () -> showSettings("theme")));
         settingsRule();
-        settingsAdd(settingsRow("语言", "界面文字；改完需要重新打开应用", langValue(), true,
-                () -> showSettings("lang")));
+        settingsAdd(settingsRow("图库网格密度", "所有照片视图每行显示的缩略图列数",
+                libraryColsValue(), true, this::showLibraryColsSheet));
         settingsRule();
-        settingsAdd(settingsRow("屏幕方向", "横屏时画布在左、参数在右", orientationValue(), true,
-                this::showOrientationSheet));
+        settingsAdd(settingsRow("进入编辑时抽屉状态", "从图库点开照片时底部参数面板的初始展开方式",
+                defaultDrawerValue(), true, this::showDefaultDrawerSheet));
         settingsRule();
-        settingsAdd(settingsRow("滑杆样式", "尺子 = 原来的样子；轨道 = 拇指跟手，刻度印在下面",
+        settingsAdd(settingsRow("滑杆样式", "轨道 = Lightroom 双极原点圆点；尺子 = 暗房刻度盘",
                 sliderStyleValue(), true, this::showSliderStyleSheet));
         settingsRule();
-        settingsAdd(settingsSwitch("界面动画", "文字逐字、边框、滑竿刻度、相纸条、页面转场；关掉更快",
+        settingsAdd(settingsSwitch("触感震动反馈", "滑杆回中、双击复位、页签切换与抽屉收折轻触反馈",
+                LrTheme.hapticsEnabled, on -> {
+                    LrTheme.hapticsEnabled = on;
+                    getSharedPreferences("ui", MODE_PRIVATE).edit()
+                            .putBoolean("haptics", on).apply();
+                    if (on) LrTheme.tick(settingsScreen);
+                }));
+        settingsRule();
+        settingsAdd(settingsSwitch("界面过渡动效", "面板展开、页面推入与底部弹窗动画；关闭后瞬时切换",
                 arrivalAnim(), this::setArrivalAnim));
+        settingsRule();
+        settingsAdd(settingsRow("屏幕方向", "横屏时画布在左、参数栏固定在右", orientationValue(), true,
+                this::showOrientationSheet));
+        settingsRule();
+        settingsAdd(settingsRow("语言", "界面显示语言；切换后需重新打开应用", langValue(), true,
+                () -> showSettings("lang")));
 
-        settingsGroup("预览 \u00b7 PREVIEW");
-        settingsAdd(settingsSwitch("直方图", "叠在画面左上角的分布", histogramOn, on -> {
+        settingsGroup("画布与预览 \u00b7 PREVIEW");
+        settingsAdd(settingsSwitch("直方图", "在编辑器画布左上角实时叠加亮度与色彩分布", histogramOn, on -> {
             histogramOn = on;
             getSharedPreferences("ui", MODE_PRIVATE).edit()
                     .putBoolean("histogram", on).apply();
@@ -34379,7 +34824,7 @@ public class MainActivity extends Activity {
         settingsAdd(settingsRow("HDR 屏幕预览", hdrDetailLine(), null, true,
                 this::showHdrSheet));
         settingsRule();
-        settingsAdd(settingsSwitch("原图提亮", "看原图时抬亮暗部；关掉更接近解码本身",
+        settingsAdd(settingsSwitch("原图提亮", "对比原图时自动抬亮暗部；关闭则展示线性解码原貌",
                 rawAutoBright, on -> {
                     rawAutoBright = on;
                     getSharedPreferences("ui", MODE_PRIVATE).edit()
@@ -34387,55 +34832,134 @@ public class MainActivity extends Activity {
                     refreshOriginalView();
                 }));
 
-        settingsGroup("工作区 \u00b7 WORKSPACE");
+        settingsGroup("工作区与预设 \u00b7 WORKSPACE");
         settingsAdd(settingsSwitch("同名 JPG 的位置",
-                "导入 RAW 时读同目录同名 JPG 的位置，导出 JPEG 写回；DNG 母版不带位置",
+                "导入 RAW 时自动关联同目录同名 JPG 的 GPS 坐标，并在导出 JPEG 时写回",
                 matchCompanionJpeg(), on -> {
                     getSharedPreferences("ui", MODE_PRIVATE).edit()
                             .putBoolean("match_raw_jpeg", on).apply();
                     if (on) refreshGpsForAllFrames();
                 }));
         settingsRule();
-        settingsAdd(settingsRow("预设", presetCountLine(), null, true, this::showPresetsPanel));
+        settingsAdd(settingsRow("预设库", "管理、导入或导出已保存的胶片调色预设", presetCountLine(), true,
+                this::showPresetsPanel));
         settingsRule();
-        settingsAdd(settingsRow("重新扫描相册", "在系统相册里删完照片后，重新读一遍", null, true, () -> {
+        settingsAdd(settingsRow("重新扫描相册", "同步系统相册中的外部增删变动", null, true, () -> {
             loadAlbum();
             showInAppToast("正在重新扫描相册");
         }));
 
-        settingsGroup("关于 \u00b7 ABOUT");
-        settingsAdd(settingsRow("版本", null,
+        settingsGroup("关于与许可 \u00b7 ABOUT");
+        settingsAdd(settingsRow("版本与设备诊断", "查看 Vulkan GPU、双引擎构建信息与显存预算",
                 UpdateCheck.versionName(this) + "\uff08" + UpdateCheck.versionCode(this) + "\uff09",
                 true, () -> showSettings("about")));
         settingsRule();
         settingsAdd(settingsRow("检查更新", null, null, true,
                 () -> UpdateCheck.check(this, true)));
         settingsRule();
-        settingsAdd(settingsSwitch("驱动报告", deviceReportLine(), DeviceReport.enabled(this),
+        settingsAdd(settingsSwitch("匿名驱动报告", deviceReportLine(), DeviceReport.enabled(this),
                 on -> DeviceReport.setEnabled(this, on)));
         settingsRule();
-        // **上传步骤与仓库都归「关于与诊断」。** 一个是出问题才用，一个看一次就
-        // 够；根页只留每天会碰的那几行，这页才不会变成第二条动作单。
-        settingsAdd(settingsRow("反馈群", "微信群 / QQ 群", null, true,
-                () -> showFeedbackGroup()));
+        settingsAdd(settingsRow("反馈交流群", "微信群 / QQ 群", null, true,
+                this::showFeedbackGroup));
         settingsRule();
-        settingsAdd(settingsRow("开源许可", "引擎、移植与字体", null, true,
-                () -> showSettings("licence")));
+        settingsAdd(settingsRow("开源许可声明", "GPL-3.0-or-later、CC BY-SA 4.0、Apache-2.0 与衍生仓库",
+                null, true, () -> showSettings("licence")));
+    }
+
+    private void applyLiveAccent(String accentMode) {
+        LrTheme.applyAccent(accentMode);
+        applyPalette(true);
+        getSharedPreferences("ui", MODE_PRIVATE).edit()
+                .putString("lr_accent", LrTheme.currentAccent)
+                .putBoolean("dark", true)
+                .apply();
+        if (lrBottomBar != null) lrBottomBar.refreshTheme();
+        if (lrSubBar != null) lrSubBar.refreshTheme();
+        if (lrLibrary != null) lrLibrary.refreshTheme();
+        if (localSpotOverlay != null) localSpotOverlay.invalidate();
+        invalidateDialBars(uiRoot);
+        refreshComparePill();
+        if (settingsOpen) fillSettings();
     }
 
     private void fillSettingsTheme() {
         final TextView note = mixedLabel(
-                "当前已启用统一的 Lightroom 深色工作室视觉主题，适用于图库、编辑器与全部面板。",
-                8.5f, UI_MUTED);
-        note.setPadding(dp(16), dp(16), dp(16), dp(2));
-        note.setLineSpacing(dp(2), 1f);
+                "采用 Lightroom Mobile 深空暗室底色（#0B0B0D 画布 · #1C1C21 抽屉卡片），避免高饱和界面干扰色彩判断；点选下方强调色可实时生效。",
+                9.5f, LrTheme.TEXT_SECONDARY);
+        note.setPadding(dp(18), dp(14), dp(18), dp(2));
+        note.setLineSpacing(dp(2.5f), 1f);
         settingsBody.addView(note);
 
-        settingsGroup("配色 \u00b7 PALETTE");
-        settingsAdd(settingsCheckRow("Lightroom 深色工作室", "深空灰黑画布 \u00b7 #3897F0 蓝色强调（当前统一视觉）", true, () -> {
-            getSharedPreferences("ui", MODE_PRIVATE).edit().putBoolean("dark", true).apply();
-            fillSettings();
-        }));
+        final String cur = LrTheme.currentAccent;
+        settingsGroup("强调色方案 \u00b7 ACCENT PALETTE");
+        settingsAdd(settingsCheckRow(
+                "LR 经典深空蓝（默认）",
+                "#3897F0 专业修图蓝 · 清晰区分选中工具与双极滑杆状态",
+                LrTheme.ACCENT_BLUE.equals(cur),
+                () -> { LrTheme.tick(settingsScreen); applyLiveAccent(LrTheme.ACCENT_BLUE); }));
+        settingsRule();
+        settingsAdd(settingsCheckRow(
+                "暗房安全灯暖珀橙",
+                "#F59E0B 胶片暗房琥珀色 · 夜间低眩光修图更护眼",
+                LrTheme.ACCENT_AMBER.equals(cur),
+                () -> { LrTheme.tick(settingsScreen); applyLiveAccent(LrTheme.ACCENT_AMBER); }));
+        settingsRule();
+        settingsAdd(settingsCheckRow(
+                "纯净钛银冰蓝",
+                "#7DD3FC 低饱和冷银蓝 · 进一步降低界面色偏干扰",
+                LrTheme.ACCENT_ICE.equals(cur),
+                () -> { LrTheme.tick(settingsScreen); applyLiveAccent(LrTheme.ACCENT_ICE); }));
+    }
+
+    private String libraryColsValue() {
+        final int cols = lrLibrary != null ? lrLibrary.getColumns()
+                : getSharedPreferences("ui", MODE_PRIVATE).getInt("lib_cols", 3);
+        return cols == 4 ? "4 列紧凑" : "3 列标准";
+    }
+
+    private void showLibraryColsSheet() {
+        final int cols = lrLibrary != null ? lrLibrary.getColumns()
+                : getSharedPreferences("ui", MODE_PRIVATE).getInt("lib_cols", 3);
+        final String[] names = {
+                "3 列标准 · 显示胶片徽章与更大缩略图" + (cols == 3 ? "  \u00b7 现在" : ""),
+                "4 列紧凑 · 单屏浏览更多照片" + (cols == 4 ? "  \u00b7 现在" : "")
+        };
+        showActionSheet("图库网格密度", "也可随时在图库右上角点网格图标一键切换。", names, which -> {
+            if (which != 0 && which != 1) return;
+            final int want = which == 1 ? 4 : 3;
+            getSharedPreferences("ui", MODE_PRIVATE).edit().putInt("lib_cols", want).apply();
+            if (lrLibrary != null) lrLibrary.setColumns(want);
+            if (settingsOpen) fillSettings();
+        });
+    }
+
+    private String defaultDrawerValue() {
+        final String v = getSharedPreferences("ui", MODE_PRIVATE).getString("default_drawer", "collapsed");
+        if ("expanded".equals(v)) return "默认展开";
+        if ("remember".equals(v)) return "记住上次";
+        return "默认收起";
+    }
+
+    private void showDefaultDrawerSheet() {
+        final String cur = getSharedPreferences("ui", MODE_PRIVATE).getString("default_drawer", "collapsed");
+        final String[] ids = {"collapsed", "expanded", "remember"};
+        final String[] names = {
+                "默认收起 · 先看全屏大图，点底部工具栏或上滑展开",
+                "默认展开 · 进入编辑即打开当前工具面板",
+                "记住上次 · 保持上一次离开编辑器时的抽屉状态"
+        };
+        for (int i = 0; i < ids.length; ++i) {
+            if (ids[i].equals(cur)) names[i] = names[i] + "  \u00b7 现在";
+        }
+        showActionSheet("进入编辑时抽屉状态",
+                "在编辑器内也可随时下拉面板顶部横条收起，或在底栏上滑展开。",
+                names, which -> {
+                    if (which < 0 || which >= ids.length) return;
+                    getSharedPreferences("ui", MODE_PRIVATE).edit()
+                            .putString("default_drawer", ids[which]).apply();
+                    if (settingsOpen) fillSettings();
+                });
     }
 
     /** 语言 / LANGUAGE — one of three, and a restart to make it real. */
@@ -34445,9 +34969,9 @@ public class MainActivity extends Activity {
         final TextView note = mixedLabel(pending
                 ? "已选好。重新打开应用后生效 —— 当前照片、参数和摆位都会保留。"
                 : "现在用的是这一套。换语言要重新打开应用；照片和参数会保留。",
-                8.5f, UI_MUTED);
-        note.setPadding(dp(16), dp(16), dp(16), dp(2));
-        note.setLineSpacing(dp(2), 1f);
+                9.5f, LrTheme.TEXT_SECONDARY);
+        note.setPadding(dp(18), dp(14), dp(18), dp(2));
+        note.setLineSpacing(dp(2.5f), 1f);
         settingsBody.addView(note);
 
         settingsGroup("语言 \u00b7 LANGUAGE");
@@ -34465,13 +34989,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    /**
-     * The pref is written but `Lang` is left alone on purpose: the page has to
-     * keep reading the old language until the Activity is rebuilt, or the note
-     * would flip to "已选好" and the rows would redraw in a language the rest of
-     * the screen is not in yet.
-     */
     private void setLang(String m) {
+        LrTheme.tick(settingsScreen);
         getSharedPreferences("ui", MODE_PRIVATE).edit().putString("lang", m).apply();
         fillSettings();
     }
@@ -34486,17 +35005,16 @@ public class MainActivity extends Activity {
         probeNow();
         settingsGroup("本机 \u00b7 DEVICE");
         settingsInfo("GPU", probe.describe());
+        settingsRule();
         settingsInfo("可导入", String.format(java.util.Locale.US, "%.1f MP \uff08内存上限\uff09",
                 maxImportPixels(false) / 1e6));
+        settingsRule();
         settingsInfo("引擎", buildLine());
-        // **Two engines, two lines.** The shelf merges both catalogues, so a page
-        // that named only the Vulkan one read as if the other did not exist.
+        settingsRule();
         settingsInfo("第二引擎", FotuFilm.buildInfo(this));
-        // **Only when something was repaired.** A permanent "自愈：无" row is
-        // noise; a row that appears is a signal, and it is the first thing to
-        // ask for when a report says the picture came out strange.
         final String healed = SelfHeal.summary();
         if (!"nothing repaired".equals(healed)) {
+            settingsRule();
             settingsInfo("自愈", healed);
         }
 
@@ -34514,25 +35032,32 @@ public class MainActivity extends Activity {
     }
 
     private void fillSettingsLicence() {
-        settingsBody.addView(licenceBlock("物理模型与数据",
+        settingsGroup("组件与引擎声明 \u00b7 CREDITS");
+        settingsAdd(licenceBlock("物理模型与数据",
                 "spektrafilm \u2014 Andrea Volpato。胶片过程模型、实测彩色 profile 与放大 LUT，"
                 + "原实现为 Python + Metal，以 CC BY-SA 4.0 分发。"));
-        settingsBody.addView(licenceBlock("原生移植",
+        settingsRule();
+        settingsAdd(licenceBlock("原生移植",
                 "SpektraLab \u2014 Hanze Qiu。把上面的引擎重写成 C++ / Metal 并做出 macOS 应用，"
                 + "以 GPL-3.0-or-later 分发；本仓库的上游即其 vulkan-engine-1.3.4。"));
-        settingsBody.addView(licenceBlock("第二引擎 \u2014 Fotufilm",
+        settingsRule();
+        settingsAdd(licenceBlock("第二引擎 \u2014 Fotufilm",
                 "Fotufilm \u2014 MUAStudio Inc.（fotufilm.com）。引擎代码以 Apache-2.0 分发；"
                 + "47 支胶片的 profile 与光谱样本以 CC BY-SA 4.0 分发，保留其版权、注明改动。"
                 + "本应用通过自己的 C++ 宿主调用它。"));
-        settingsBody.addView(licenceBlock("Android / Vulkan 移植",
-                "本仓库。Vulkan 后端、JNI、界面、分带渲染与显存管理、色相校正标定，"
+        settingsRule();
+        settingsAdd(licenceBlock("Android / Vulkan 移植",
+                "SAINTTaiYi/SpektraLab-Android。Vulkan 后端、JNI、界面、分带渲染与显存管理、色相校正标定，"
                 + "同样以 GPL-3.0-or-later 分发。"));
-        settingsBody.addView(licenceBlock("Lightroom 风格 UI 修改版",
-                "基于 SAINTTaiYi/SpektraLab-Android（commit b17e73b / v1.7.4t）的 Android UI 与交互重构"
-                + "（按导入日期分组图库、6 段主底栏、二级胶囊栏、局部画布拖点调节与圆角深色面板），"
-                + "保留全部双引擎功能，同样以 GPL-3.0-or-later 分发。"));
-        settingsBody.addView(licenceBlock("字体",
+        settingsRule();
+        settingsAdd(licenceBlock("Lightroom 风格 UI 修改版（v1.7.4t-lr2）",
+                "基于 SAINTTaiYi/SpektraLab-Android（commit b17e73b / v1.7.4t）的 Android UI 与交互增强版"
+                + "（日期分组图库、跟手参数抽屉、四点可缩放局部蒙版、顶栏快捷切图与复制粘贴调色、分组卡片设置页与实时强调色切换），"
+                + "保留全部双引擎功能，同样以 GPL-3.0-or-later 公开完整修改源码。"));
+        settingsRule();
+        settingsAdd(licenceBlock("字体",
                 "Inter（SIL Open Font License 1.1）；中文为 OPPO Sans，随应用一并分发。"));
+
         settingsGroup("全文 \u00b7 LICENCE");
         settingsAdd(settingsRow("在仓库里读 LICENSE", "GPL-3.0-or-later、CC BY-SA 4.0、Apache-2.0",
                 null, true, this::openRepo));
@@ -34545,9 +35070,6 @@ public class MainActivity extends Activity {
     }
 
     // ---- 这一页的零件 ----------------------------------------------------
-
-    /** 一组的小标题：中文 + 拉丁小字，和冲印页的 section 头同一套。 */
-    // ------------------------------------------------------------------ 屏幕方向
 
     private static final String[] ORIENT_IDS = {"auto", "portrait", "landscape"};
     private static final String[] ORIENT_NAMES = {"跟随系统", "锁定竖屏", "锁定横屏"};
@@ -34562,13 +35084,6 @@ public class MainActivity extends Activity {
         return ORIENT_NAMES["portrait".equals(v) ? 1 : "landscape".equals(v) ? 2 : 0];
     }
 
-    /**
-     * 把偏好交给系统。
-     *
-     * <p>**这是给自己用的旋钮，不是系统的。** 手机上「自动旋转」关着的人
-     * 永远看不到横屏布局；这里能把横屏按住，也能反过来把竖屏钉死。
-     * `SENSOR_LANDSCAPE` 允许左右两个横，`PORTRAIT` 只给正的竖。
-     */
     private void applyOrientationPref() {
         final String v = orientationPref();
         final int want = "portrait".equals(v)
@@ -34592,21 +35107,19 @@ public class MainActivity extends Activity {
         final int cur = sliderStylePref();
         final String[] names = {
                 "尺子 · 刻度在固定指针下滑动",
-                "轨道 · 拇指跟手，刻度印在下面",
+                "轨道 · 拇指跟手，双极原点居中",
         };
         for (int i = 0; i < names.length; ++i) {
             if (i == cur) names[i] = names[i] + "  \u00b7 现在";
         }
         showActionSheet("滑杆样式",
-                "所有滑杆和刻度盘都用这一套。\n"
-                        + "尺子是原来的样子；轨道在下面印一排刻度，偶数位带数字。",
+                "所有滑杆和刻度盘共用同一套外观。\n"
+                        + "轨道样式采用 Lightroom 双极原点填充与圆点拇指；尺子样式保留经典刻度滑动。",
                 names, which -> {
                     if (which < 0 || which >= 2) return;
                     getSharedPreferences("ui", MODE_PRIVATE).edit()
                             .putInt("slider_style", which).apply();
                     DialBar.setStyle(which);
-                    // **已经建好的那些 bar 只在 onDraw 里读这个静态值**，所以
-                    // 换一下 + 重画一遍就够了，不用重建任何一页。
                     invalidateDialBars(uiRoot);
                     if (settingsOpen) fillSettings();
                 });
@@ -34642,40 +35155,44 @@ public class MainActivity extends Activity {
     }
 
     private void settingsGroup(String title) {
-        // **The anchor of a section, and it has to look like one.** 8.5 sp of
-        // L2 with a tenth of an em of tracking read as another list row. At 12
-        // sp / 600 / L2 with a full sp of tracking it is a heading you can jump
-        // to while scrolling.
-        final TextView t = mixedLabel(title, 8.5f, UI_MUTED);
-        weight(t, 500);
-        t.setLetterSpacing(0.09f);      // ≈ 1.0 sp at 12 sp
-        t.setPadding(dp(16), dp(26), dp(16), dp(8));
+        final TextView t = mixedLabel(title, 9f, LrTheme.TEXT_SECONDARY);
+        weight(t, 600);
+        t.setLetterSpacing(0.08f);
+        t.setPadding(dp(20), dp(18), dp(20), dp(7));
         settingsBody.addView(t, new LinearLayout.LayoutParams(-1, -2));
+
+        final LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(LrTheme.roundRectStroke(
+                LrTheme.BG_SHEET, LrTheme.BORDER, Math.max(1, dp(1)), dp(12)));
+        card.setClipToOutline(true);
+        final LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.leftMargin = dp(14);
+        clp.rightMargin = dp(14);
+        settingsBody.addView(card, clp);
+        currentSettingsCard = card;
+    }
+
+    private LinearLayout settingsTargetHost() {
+        return currentSettingsCard != null ? currentSettingsCard : settingsBody;
     }
 
     private void settingsAdd(View row) {
-        settingsBody.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        settingsTargetHost().addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
-    /** 行与行之间的发丝线，左边留 16 dp —— 系统设置的做法。 */
     private void settingsRule() {
         final View v = new View(this);
-        // A divider is not a card's edge: `UI_RULE` is the one step quieter.
-        v.setBackgroundColor(UI_RULE);
+        v.setBackgroundColor(LrTheme.DIVIDER);
         final LinearLayout.LayoutParams lp =
                 new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(dp(0.6f))));
         lp.leftMargin = dp(16);
-        settingsBody.addView(v, lp);
+        lp.rightMargin = dp(16);
+        settingsTargetHost().addView(v, lp);
     }
 
-    /** 按下时的一层极淡的墨：这个 app 没有 Ripple，这是同一件事的最小实现。 */
     private android.graphics.drawable.Drawable settingsPress() {
-        final android.graphics.drawable.StateListDrawable d =
-                new android.graphics.drawable.StateListDrawable();
-        d.addState(new int[]{android.R.attr.state_pressed},
-                new android.graphics.drawable.ColorDrawable(darkTheme ? 0x14FFFFFF : 0x0A000000));
-        d.addState(new int[0], new android.graphics.drawable.ColorDrawable(0x00000000));
-        return d;
+        return LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, dp(8));
     }
 
     /** 一行：标题、可选副标题、可选右侧值、可选箭头。 */
@@ -34684,41 +35201,40 @@ public class MainActivity extends Activity {
         final LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(11), dp(16), dp(11));
-        row.setBackground(settingsPress());
-        row.setMinimumHeight(dp(52));
+        row.setPadding(dp(16), dp(12), dp(14), dp(12));
+        row.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, 0f));
+        row.setMinimumHeight(dp(54));
 
         final LinearLayout text = new LinearLayout(this);
         text.setOrientation(LinearLayout.VERTICAL);
-        final TextView head = mixedLabel(title, 11f, UI_INK);
+        final TextView head = mixedLabel(title, 12.5f, LrTheme.TEXT_PRIMARY);
         weight(head, 500);
         text.addView(head);
         if (sub != null && !sub.isEmpty()) {
-            // **12.5 sp, 1.45 line height, L3, 4 dp under the title.** The note
-            // under a setting is the sentence that explains it, and it was 8.5
-            // sp of a 45 % grey -- the hardest thing in the app to read.
-            final TextView s = mixedLabel(sub, 8.5f, UI_FAINT);
-            s.setPadding(0, dp(4), 0, 0);
-            s.setLineSpacing(0f, 1.45f);
+            final TextView s = mixedLabel(sub, 9.5f, LrTheme.TEXT_SECONDARY);
+            s.setPadding(0, dp(3), 0, 0);
+            s.setLineSpacing(0f, 1.35f);
             text.addView(s);
         }
         row.addView(text, new LinearLayout.LayoutParams(0, -2, 1f));
 
         if (value != null && !value.isEmpty()) {
-            // L2 and 500: the state of a setting is a value, not a hint.
-            final TextView v = mixedLabel(value, 9f, UI_MUTED);
+            final TextView v = mixedLabel(value, 10.5f, LrTheme.TEXT_SECONDARY);
             weight(v, 500);
             v.setGravity(android.view.Gravity.END);
-            v.setPadding(dp(12), 0, 0, 0);
+            v.setPadding(dp(10), 0, 0, 0);
             row.addView(v, new LinearLayout.LayoutParams(-2, -2));
         }
         if (chevron) {
-            final TextView c = label("\u203a", 15f, UI_FAINT, tfBody);
-            c.setPadding(dp(7), 0, 0, 0);
+            final TextView c = label("\u203a", 16f, LrTheme.TEXT_TERTIARY, tfBody);
+            c.setPadding(dp(6), 0, 0, 0);
             row.addView(c);
         }
         if (tap != null) {
-            row.setOnClickListener(v -> tap.run());
+            row.setOnClickListener(v -> {
+                LrTheme.tick(v);
+                tap.run();
+            });
         } else {
             row.setClickable(false);
         }
@@ -34732,28 +35248,31 @@ public class MainActivity extends Activity {
         final SettingsSwitch sw = new SettingsSwitch(this);
         sw.setOn(on);
         sw.setContentDescription(title);
-        sw.setOnClickListener(v -> { sw.setOn(!sw.isOn()); set.accept(sw.isOn()); });
-        row.setOnClickListener(v -> { sw.setOn(!sw.isOn()); set.accept(sw.isOn()); });
+        final View.OnClickListener toggle = v -> {
+            LrTheme.tick(row);
+            sw.setOn(!sw.isOn());
+            set.accept(sw.isOn());
+        };
+        sw.setOnClickListener(toggle);
+        row.setOnClickListener(toggle);
         row.setClickable(true);
-        row.addView(sw, new LinearLayout.LayoutParams(dp(46), dp(28)));
+        final LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(46), dp(26));
+        swLp.leftMargin = dp(10);
+        row.addView(sw, swLp);
         return row;
     }
 
-    /** 一行带着勾的选项（主题、以后别的「选一个」）。 */
+    /** 一行带着勾的选项。 */
     private LinearLayout settingsCheckRow(String title, String sub, boolean checked, Runnable tap) {
         final LinearLayout row = settingsRow(title, sub, null, false, tap);
         final CheckMark tick = new CheckMark(this);
         tick.setVisibility(checked ? View.VISIBLE : View.INVISIBLE);
-        row.addView(tick, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        final LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        tlp.leftMargin = dp(10);
+        row.addView(tick, tlp);
         return row;
     }
 
-    /**
-     * **开关是自己画的。** 平台 `android.widget.Switch` 在这套主题下带一个
-     * 48 dp 的最小高度：手柄被拉成 48 dp 的大圆点，整行也比别人高 18 dp。
-     * 46 x 28 dp、轨道 17、手柄 24 是系统设置里那枚开关的比例；颜色读
-     * UI_BLUE / UI_LINE，两套配色自动对。160 ms 出缓动，不回弹。
-     */
     private final class SettingsSwitch extends View {
         private final android.graphics.Paint p =
                 new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
@@ -34785,31 +35304,19 @@ public class MainActivity extends Activity {
             } else {
                 pos = on ? 1f : 0f;
             }
-            final float tr = h * 0.60f, ty = (h - tr) * 0.5f;
+            final float tr = h * 0.68f, ty = (h - tr) * 0.5f;
             r.set(0f, ty, w, ty + tr);
             p.setStyle(android.graphics.Paint.Style.FILL);
-            p.setColor(on ? ((UI_BLUE & 0x00FFFFFF) | 0x73000000) : UI_LINE);
+            p.setColor(on ? LrTheme.ACCENT : LrTheme.TRACK);
             c.drawRoundRect(r, tr * 0.5f, tr * 0.5f, p);
-            final float d = h * 0.86f, rad = d * 0.5f;
-            final float cx = rad + (w - d) * pos, cy = h * 0.5f;
-            p.setColor(on ? UI_BLUE : (darkTheme ? 0xFF7A736A : 0xFFFFFFFF));
+            final float d = h * 0.80f, rad = d * 0.5f;
+            final float pad = (h - d) * 0.5f;
+            final float cx = pad + rad + (w - d - pad * 2f) * pos, cy = h * 0.5f;
+            p.setColor(on ? 0xFFFFFFFF : 0xFFB8B8C4);
             c.drawCircle(cx, cy, rad, p);
-            if (!on) {
-                p.setStyle(android.graphics.Paint.Style.STROKE);
-                p.setStrokeWidth(Math.max(1f, rad * 0.09f));
-                p.setColor(darkTheme ? 0x33FFFFFF : 0x22000000);
-                c.drawCircle(cx, cy, rad - p.getStrokeWidth() * 0.5f, p);
-            }
         }
     }
 
-    /**
-     * 一个勾。
-     *
-     * <p>`\u2713` 在两个内置字体里都不一定有；缺字时系统会去回退字体里找，
-     * 找到一个粗细、大小都不属于这套界面的勾。两条线是十一行代码，而且它跟片边
-     * 页那支笔、跟按钮的描边都是同一种画法。
-     */
     private static final class CheckMark extends View {
         private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
         CheckMark(android.content.Context c) { super(c); }
@@ -34819,7 +35326,7 @@ public class MainActivity extends Activity {
             pen.setStrokeCap(Paint.Cap.ROUND);
             pen.setStrokeJoin(Paint.Join.ROUND);
             pen.setStrokeWidth(Math.max(2f, w * 0.13f));
-            pen.setColor(UI_BLUE);
+            pen.setColor(LrTheme.ACCENT);
             final Path p = new Path();
             p.moveTo(w * 0.14f, h * 0.54f);
             p.lineTo(w * 0.40f, h * 0.80f);
@@ -34832,22 +35339,24 @@ public class MainActivity extends Activity {
     private void settingsInfo(String key, String value) {
         final LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(10), dp(16), dp(10));
-        box.addView(mixedLabel(key, 8.5f, UI_MUTED));
-        final TextView v = mixedLabel(value == null ? "?" : value, 10f, UI_INK);
+        box.setPadding(dp(16), dp(11), dp(16), dp(11));
+        box.addView(mixedLabel(key, 9f, LrTheme.TEXT_SECONDARY));
+        final TextView v = mixedLabel(value == null ? "?" : value, 11f, LrTheme.TEXT_PRIMARY);
         v.setPadding(0, dp(3), 0, 0);
         v.setLineSpacing(dp(2), 1f);
         v.setTextIsSelectable(true);
         box.addView(v);
-        settingsBody.addView(box, new LinearLayout.LayoutParams(-1, -2));
+        settingsTargetHost().addView(box, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private View licenceBlock(String title, String body) {
         final LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(14), dp(16), dp(6));
-        box.addView(mixedLabel(title, 10f, UI_INK));
-        final TextView b = mixedLabel(body, 8.5f, UI_MUTED);
+        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        final TextView head = mixedLabel(title, 11.5f, LrTheme.TEXT_PRIMARY);
+        weight(head, 500);
+        box.addView(head);
+        final TextView b = mixedLabel(body, 9.5f, LrTheme.TEXT_SECONDARY);
         b.setPadding(0, dp(4), 0, 0);
         b.setLineSpacing(dp(2.5f), 1f);
         b.setTextIsSelectable(true);
@@ -34857,13 +35366,6 @@ public class MainActivity extends Activity {
 
     // ---- 设置里几行要用到的值 --------------------------------------------
 
-    /**
-     * HDR 那一行的第二行。
-     *
-     * <p>`hdrPreviewRowText()` 是给动作单用的，它以「HDR 屏幕预览：」开头 ——
-     * 放进设置页就会变成「HDR 屏幕预览 / HDR 屏幕预览：开」的自言自语。这里
-     * 只留值，和别的行同一套写法。
-     */
     private String hdrDetailLine() {
         if (!hdrDisplaySupported()) return "这台屏幕不支持，画布走 SDR";
         if (android.os.Build.VERSION.SDK_INT < 26) return "系统版本不支持";
@@ -34873,7 +35375,9 @@ public class MainActivity extends Activity {
     }
 
     private String themeValue() {
-        return "Lightroom 深色";
+        if (LrTheme.ACCENT_AMBER.equals(LrTheme.currentAccent)) return "暗房暖珀橙";
+        if (LrTheme.ACCENT_ICE.equals(LrTheme.currentAccent)) return "纯净钛银蓝";
+        return "经典深空蓝";
     }
 
     private String presetCountLine() {
@@ -35433,7 +35937,7 @@ public class MainActivity extends Activity {
         // A new photograph starts at the two entry cards, never on a page
         // whose switch belonged to the frame before it.
         CrashTrail.mark(this, "import:page");
-        if (edgePageIndex >= 0) openEdgePage(-1);
+        if (activeTabIndex == 5 && edgePageIndex < 0) openEdgePage(0);
         // A frame the strip remembers but the system will not open any more:
         // say so in one sentence instead of letting a SecurityException be
         // classified as [E-9000] 未归类.
@@ -45899,7 +46403,14 @@ public class MainActivity extends Activity {
 
     /** True when back closed one level inside the app, false when there is nothing left. */
     private boolean backOneLevel() {
-        if (settingsOpen) { closeSettings(); return true; }
+        if (settingsOpen) {
+            if (settingsSection != null) {
+                showSettings(null);
+            } else {
+                closeSettings();
+            }
+            return true;
+        }
         if (libraryOpen) {
             if (lrLibrary != null && lrLibrary.isSelectionMode()) {
                 lrLibrary.exitSelectionMode();
@@ -45910,8 +46421,18 @@ public class MainActivity extends Activity {
         if (shelfExpanded) { setShelfExpanded(false); return true; }
         if (curveStage != null) { closeViewTool(); return true; }
         if (negMode) { leaveNegative(); return true; }
-        if (activeTabIndex == 4 && composeSubPage != 0) { showComposePage(0); return true; }
-        if (!landscapeMode && !panelCollapsed) { setPanelCollapsed(true); return true; }
+        if (!landscapeMode && !panelCollapsed) {
+            if (activeTabIndex == 4 && composeSubPage != 0) {
+                showComposePage(0);
+                return true;
+            }
+            setPanelCollapsed(true);
+            return true;
+        }
+        if (landscapeMode && activeTabIndex == 4 && composeSubPage != 0) {
+            showComposePage(0);
+            return true;
+        }
         returnToLibrary();
         return true;
     }

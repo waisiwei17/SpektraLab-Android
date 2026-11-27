@@ -21,14 +21,15 @@ public final class LrAnim {
 
     private LrAnim() { }
 
-    public static final Interpolator EASE_DECEL     = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
-    public static final Interpolator EASE_STANDARD  = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
-    public static final Interpolator EASE_OUT_QUICK = new PathInterpolator(0.2f, 0.9f, 0.3f, 1f);
+    public static final Interpolator EASE_DECEL      = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
+    public static final Interpolator EASE_EMPHASIZED = new PathInterpolator(0.18f, 0.9f, 0.22f, 1f);
+    public static final Interpolator EASE_STANDARD   = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
+    public static final Interpolator EASE_OUT_QUICK  = new PathInterpolator(0.2f, 0.9f, 0.3f, 1f);
 
     public static final int MS_FAST       = 140;
-    public static final int MS_PANEL      = 210;
-    public static final int MS_SHEET      = 270;
-    public static final int MS_TRANSITION = 260;
+    public static final int MS_PANEL      = 200;
+    public static final int MS_SHEET      = 230;
+    public static final int MS_TRANSITION = 240;
 
     public static void attachPressFeedback(final View v) {
         if (v == null) return;
@@ -37,19 +38,20 @@ public final class LrAnim {
                 case MotionEvent.ACTION_DOWN:
                     view.animate().cancel();
                     view.animate()
-                            .scaleX(0.93f)
-                            .scaleY(0.93f)
-                            .setDuration(85)
+                            .scaleX(0.94f)
+                            .scaleY(0.94f)
+                            .setDuration(80)
                             .setInterpolator(EASE_OUT_QUICK)
                             .start();
                     break;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_OUTSIDE:
                     view.animate().cancel();
                     view.animate()
                             .scaleX(1f)
                             .scaleY(1f)
-                            .setDuration(160)
+                            .setDuration(150)
                             .setInterpolator(EASE_DECEL)
                             .start();
                     break;
@@ -64,26 +66,39 @@ public final class LrAnim {
         if (panel == null) return;
         panel.animate().cancel();
         panel.setAlpha(0f);
-        panel.setTranslationY(LrTheme.dpF(panel.getContext(), 8f));
+        panel.setTranslationY(LrTheme.dpF(panel.getContext(), 7f));
         panel.animate()
                 .alpha(1f)
                 .translationY(0f)
-                .setDuration(180)
-                .setInterpolator(EASE_DECEL)
+                .setDuration(175)
+                .setInterpolator(EASE_EMPHASIZED)
+                .start();
+    }
+
+    public static void animateSheetIn(final View sheet) {
+        if (sheet == null) return;
+        sheet.animate().cancel();
+        sheet.setAlpha(0f);
+        sheet.setTranslationY(LrTheme.dpF(sheet.getContext(), 42f));
+        sheet.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(MS_SHEET)
+                .setInterpolator(EASE_EMPHASIZED)
                 .start();
     }
 
     public static void slideSwap(final View v, int direction) {
         if (v == null) return;
-        final float shift = direction * LrTheme.dpF(v.getContext(), 12f);
+        final float shift = direction * LrTheme.dpF(v.getContext(), 14f);
         v.animate().cancel();
         v.setAlpha(0f);
         v.setTranslationX(shift);
         v.animate()
                 .alpha(1f)
                 .translationX(0f)
-                .setDuration(160)
-                .setInterpolator(EASE_DECEL)
+                .setDuration(170)
+                .setInterpolator(EASE_EMPHASIZED)
                 .start();
     }
 

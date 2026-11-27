@@ -14,6 +14,7 @@ import android.content.Context;
 import android.graphics.Typeface;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -21,7 +22,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * Lightroom Mobile style 6-item primary editor bottom rail (Scheme B).
+ * Lightroom Mobile style 6-item primary editor bottom rail (Scheme B)
+ * with orientation-safe indicator positioning and swipe-up drawer gesture.
  */
 public final class LrBottomBar extends FrameLayout {
 
@@ -41,10 +43,14 @@ public final class LrBottomBar extends FrameLayout {
     private final TextView[] labels = new TextView[TAB_NAMES.length];
     private final View indicator;
     private final OnTabTapListener listener;
+    private Runnable swipeUpExpandListener;
 
     private int activeIndex = 0;
     private boolean expandedState = false;
     private ValueAnimator travelAnim;
+
+    private float touchDownX, touchDownY;
+    private boolean swipeConsumed;
 
     public LrBottomBar(Context c, Typeface hanFace, OnTabTapListener listener) {
         super(c);
@@ -90,6 +96,7 @@ public final class LrBottomBar extends FrameLayout {
 
             cell.addView(col, new LayoutParams(-2, -2, Gravity.CENTER));
             cell.setOnClickListener(v -> {
+                LrTheme.tick(cell);
                 if (this.listener != null) this.listener.onTabTap(idx);
             });
             LrAnim.attachPressFeedback(cell);
@@ -110,10 +117,77 @@ public final class LrBottomBar extends FrameLayout {
         addView(indicator, ilp);
     }
 
+    public void setOnSwipeUpExpandListener(Runnable listener) {
+        this.swipeUpExpandListener = listener;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        if (swipeUpExpandListener == null || expandedState) {
+            return super.onInterceptTouchEvent(ev);
+        }
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                touchDownX = ev.getX();
+                touchDownY = ev.getY();
+                swipeConsumed = false;
+                break;
+            case MotionEvent.ACTION_MOVE: {
+                final float dy = ev.getY() - touchDownY;
+                final float dx = Math.abs(ev.getX() - touchDownX);
+                if (!swipeConsumed && dy < -LrTheme.dpF(getContext(), 14f) && Math.abs(dy) > dx * 1.2f) {
+                    swipeConsumed = true;
+                    // Select the tab directly under finger if swiping up from a specific tab cell
+                    for (int i = 0; i < cells.length; ++i) {
+                        if (touchDownX >= cells[i].getLeft() && touchDownX <= cells[i].getRight()) {
+                            LrTheme.tick(this);
+                            if (listener != null) listener.onTabTap(i);
+                            return true;
+                        }
+                    }
+                    LrTheme.tick(this);
+                    swipeUpExpandListener.run();
+                    return true;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return super.onInterceptTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (swipeConsumed) {
+            if (event.getActionMasked() == MotionEvent.ACTION_UP
+                    || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                swipeConsumed = false;
+            }
+            return true;
+        }
+        return super.onTouchEvent(event);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w > 0 && w != oldw) {
+            post(this::repositionIndicator);
+        }
+    }
+
+    public void refreshTheme() {
+        indicator.setBackground(LrTheme.roundRect(LrTheme.ACCENT, LrTheme.dpF(getContext(), 1.5f)));
+        setSelection(activeIndex, expandedState, false);
+    }
+
     public void setSelection(final int index, final boolean expanded, final boolean animate) {
         if (index < 0 || index >= cells.length) return;
         this.activeIndex = index;
         this.expandedState = expanded;
+
+        indicator.setBackground(LrTheme.roundRect(LrTheme.ACCENT, LrTheme.dpF(getContext(), 1.5f)));
 
         for (int i = 0; i < cells.length; ++i) {
             final boolean on = expanded && i == index;
@@ -165,7 +239,7 @@ public final class LrBottomBar extends FrameLayout {
         final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
         travelAnim = anim;
         anim.setDuration(LrAnim.MS_PANEL);
-        anim.setInterpolator(LrAnim.EASE_DECEL);
+        anim.setInterpolator(LrAnim.EASE_EMPHASIZED);
         anim.addUpdateListener(a -> {
             final float p = (Float) a.getAnimatedValue();
             indicator.setTranslationX(fromX + (targetX - fromX) * p);

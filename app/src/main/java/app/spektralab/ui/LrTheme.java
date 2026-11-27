@@ -17,24 +17,30 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.ShapeDrawable;
 import android.graphics.drawable.shapes.OvalShape;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
 
 /**
- * Lightroom Mobile dark studio color tokens and drawable factories.
+ * Lightroom Mobile dark studio color tokens, live accent presets, and drawable factories.
  */
 public final class LrTheme {
 
     private LrTheme() { }
+
+    public static final String ACCENT_BLUE  = "blue";
+    public static final String ACCENT_AMBER = "amber";
+    public static final String ACCENT_ICE   = "ice";
 
     public static final int BG_CANVAS       = 0xFF0B0B0D;
     public static final int BG_BAR          = 0xFF16161A;
     public static final int BG_SHEET        = 0xFF1C1C21;
     public static final int BG_CARD         = 0xFF25252B;
     public static final int BG_CARD_PRESSED = 0xFF2F2F38;
-    public static final int BG_CARD_ACTIVE  = 0xFF1E324A;
+    public static int BG_CARD_ACTIVE        = 0xFF1E324A;
 
-    public static final int ACCENT          = 0xFF3897F0;
-    public static final int ACCENT_LIGHT    = 0xFF5FB0FF;
-    public static final int ACCENT_DIM      = 0x3D3897F0;
+    public static int ACCENT                = 0xFF3897F0;
+    public static int ACCENT_LIGHT          = 0xFF5FB0FF;
+    public static int ACCENT_DIM            = 0x3D3897F0;
 
     public static final int TEXT_PRIMARY    = 0xFFF2F2F5;
     public static final int TEXT_SECONDARY  = 0xFF9A9AA6;
@@ -47,11 +53,48 @@ public final class LrTheme {
     public static final int ON_CANVAS       = 0xFFEAEAF0;
 
     public static final int RIPPLE          = 0x26FFFFFF;
-    public static final int RIPPLE_ACCENT   = 0x333897F0;
+    public static int RIPPLE_ACCENT         = 0x333897F0;
 
     public static final int PILL_DARK       = 0xCC1C1C21;
     public static final int PILL_STROKE     = 0x38FFFFFF;
     public static final int TOAST_BG        = 0xEB23232A;
+
+    public static String currentAccent      = ACCENT_BLUE;
+    public static boolean hapticsEnabled    = true;
+
+    public static void applyAccent(String mode) {
+        if (ACCENT_AMBER.equals(mode)) {
+            currentAccent  = ACCENT_AMBER;
+            ACCENT         = 0xFFF59E0B;
+            ACCENT_LIGHT   = 0xFFFBBF24;
+            ACCENT_DIM     = 0x3DF59E0B;
+            BG_CARD_ACTIVE = 0xFF352815;
+            RIPPLE_ACCENT  = 0x33F59E0B;
+        } else if (ACCENT_ICE.equals(mode)) {
+            currentAccent  = ACCENT_ICE;
+            ACCENT         = 0xFF7DD3FC;
+            ACCENT_LIGHT   = 0xFFBAE6FD;
+            ACCENT_DIM     = 0x387DD3FC;
+            BG_CARD_ACTIVE = 0xFF1D2D3A;
+            RIPPLE_ACCENT  = 0x337DD3FC;
+        } else {
+            currentAccent  = ACCENT_BLUE;
+            ACCENT         = 0xFF3897F0;
+            ACCENT_LIGHT   = 0xFF5FB0FF;
+            ACCENT_DIM     = 0x3D3897F0;
+            BG_CARD_ACTIVE = 0xFF1E324A;
+            RIPPLE_ACCENT  = 0x333897F0;
+        }
+    }
+
+    public static void tick(View v) {
+        if (!hapticsEnabled || v == null) return;
+        try {
+            v.performHapticFeedback(
+                    HapticFeedbackConstants.CLOCK_TICK,
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+        } catch (Throwable ignored) { }
+    }
 
     public static int dp(Context c, float v) {
         return Math.round(v * c.getResources().getDisplayMetrics().density);

@@ -83,6 +83,11 @@ function Resolve-AndroidSdk {
     if ($env:ANDROID_HOME) { $candidates += $env:ANDROID_HOME }
     if ($env:ANDROID_SDK_ROOT) { $candidates += $env:ANDROID_SDK_ROOT }
     if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA "Android\Sdk") }
+    if ($env:USERNAME) { $candidates += "C:\Users\$($env:USERNAME)\AppData\Local\Android\Sdk" }
+    $candidates += @(
+        "D:\Android\Sdk",
+        "E:\Android\Sdk"
+    )
 
     foreach ($cand in $candidates) {
         if ($cand -and (Test-Path (Join-Path $cand "platforms")) -and (Test-Path (Join-Path $cand "build-tools"))) {

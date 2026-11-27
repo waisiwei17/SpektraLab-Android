@@ -77,6 +77,7 @@ public final class LrSubBar extends FrameLayout {
             if (hanFace != null) pill.setTypeface(hanFace);
             pill.setPadding(LrTheme.dp(c, 13), 0, LrTheme.dp(c, 13), 0);
             pill.setOnClickListener(v -> {
+                if (idx != activeIndex) LrTheme.tick(pill);
                 if (onSelect != null) onSelect.accept(idx);
             });
             LrAnim.attachPressFeedback(pill);
@@ -89,7 +90,14 @@ public final class LrSubBar extends FrameLayout {
         setActive(Math.max(0, Math.min(activeIndex, chips.length - 1)));
     }
 
+    public void refreshTheme() {
+        if (chips.length > 0 && activeIndex >= 0) {
+            setActive(activeIndex);
+        }
+    }
+
     public void setActive(final int index) {
+        final boolean changed = activeIndex != index;
         activeIndex = index;
         final Context c = getContext();
         final float r = LrTheme.dpF(c, 14);
@@ -102,6 +110,13 @@ public final class LrSubBar extends FrameLayout {
             if (on) {
                 pill.setBackground(LrTheme.roundRectStroke(
                         LrTheme.BG_CARD_ACTIVE, LrTheme.ACCENT, strokePx, r));
+                if (changed && pill.getWidth() > 0) {
+                    pill.animate().cancel();
+                    pill.setScaleX(0.95f);
+                    pill.setScaleY(0.95f);
+                    pill.animate().scaleX(1f).scaleY(1f)
+                            .setDuration(140).setInterpolator(LrAnim.EASE_EMPHASIZED).start();
+                }
             } else {
                 pill.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, r));
             }
