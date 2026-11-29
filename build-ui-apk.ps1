@@ -22,7 +22,8 @@
 param(
     [string]$BaseApk = "",
     [switch]$DexOnly,
-    [switch]$RefreshAssets
+    [switch]$RefreshAssets,
+    [string]$OutBuildDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,13 +33,19 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $Root = $PSScriptRoot
-$BuildDir = Join-Path $Root "app\build"
+$DefaultBuildDir = Join-Path $Root "app\build"
+$BuildDir = if ($OutBuildDir) { $OutBuildDir } else { $DefaultBuildDir }
 $TempDir = Join-Path $BuildDir "apk"
 $ClassesDir = Join-Path $BuildDir "classes"
 $ClassesJar = Join-Path $TempDir "classes.jar"
 $DexDir = Join-Path $BuildDir "dex"
 $SourcesTxt = Join-Path $TempDir "sources-win.txt"
-$StageLibDir = Join-Path $TempDir "lib\arm64-v8a"
+$DefaultStageLibDir = Join-Path $DefaultBuildDir "apk\lib\arm64-v8a"
+$StageLibDir = if ($OutBuildDir -and -not $RefreshAssets -and (Test-Path (Join-Path $DefaultStageLibDir "libspektrafilm_engine.so"))) {
+    $DefaultStageLibDir
+} else {
+    Join-Path $TempDir "lib\arm64-v8a"
+}
 $JavaSrcRoot = Join-Path $Root "app\src\main\java"
 $ManifestPath = Join-Path $Root "app\src\main\AndroidManifest.xml"
 $ResDir = Join-Path $Root "app\src\main\res"
@@ -138,8 +145,11 @@ function Get-LatestBuildTools([string]$SdkRoot) {
 function Sync-I18nAssets {
     $enTsv = Join-Path $I18nSrcDir "en.tsv"
     $phrasesTsv = Join-Path $I18nSrcDir "phrases.tsv"
+    $i18nDstDir = Join-Path $AssetsDir "i18n"
+    if ($OutBuildDir -and (Test-Path (Join-Path $i18nDstDir "en.tsv")) -and (Test-Path (Join-Path $i18nDstDir "phrases.tsv"))) {
+        return
+    }
     if ((Test-Path $enTsv) -or (Test-Path $phrasesTsv)) {
-        $i18nDstDir = Join-Path $AssetsDir "i18n"
         New-Item -ItemType Directory -Force -Path $i18nDstDir | Out-Null
         if (Test-Path $enTsv) { Copy-Item -Force $enTsv $i18nDstDir }
         if (Test-Path $phrasesTsv) { Copy-Item -Force $phrasesTsv $i18nDstDir }

@@ -50,9 +50,10 @@ public final class LrIcons {
     public static final int GRID         = 18;
     public static final int COPY         = 19;
     public static final int RESET        = 20;
-    public static final int CHEVRON_DOWN = 21;
-    public static final int CHEVRON_LEFT = 22;
-    public static final int SLIDERS      = 23;
+    public static final int CHEVRON_DOWN  = 21;
+    public static final int CHEVRON_LEFT  = 22;
+    public static final int SLIDERS       = 23;
+    public static final int CHEVRON_RIGHT = 24;
 
     public static IconDrawable create(Context c, int id, int sizeDp, int color) {
         return new IconDrawable(id, LrTheme.dp(c, sizeDp), LrTheme.dpF(c, 1.65f), color);
@@ -160,6 +161,13 @@ public final class LrIcons {
                     path.moveTo(15f * s, 5.5f * s);
                     path.lineTo(8.5f * s, 12f * s);
                     path.lineTo(15f * s, 18.5f * s);
+                    c.drawPath(path, stroke);
+                    break;
+
+                case CHEVRON_RIGHT:
+                    path.moveTo(9f * s, 5.5f * s);
+                    path.lineTo(15.5f * s, 12f * s);
+                    path.lineTo(9f * s, 18.5f * s);
                     c.drawPath(path, stroke);
                     break;
 

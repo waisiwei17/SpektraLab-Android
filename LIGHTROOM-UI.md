@@ -1,9 +1,9 @@
-# SpektraLab for Android · Lightroom Mobile 风格 UI 增强版（v1.7.4t-lr2）
+# SpektraLab for Android · Lightroom Mobile 风格 UI 增强版（v1.7.4t-lr2.1）
 
-本分支（`feat/lr-ui-v2`）在 `v1.7.4t-lr-ui` 的基础上进行了全面代码审查、潜在缺陷修复与 **Lightroom Mobile 丝滑交互升级**，完整保留 **SpektraLab-Android `v1.7.4t`** 原版双光谱胶片引擎与全部后期能力。
+本分支（`feat/lr-ui-v2`）在 `v1.7.4t-lr-ui` 与 `v1.7.4t-lr2` 的基础上持续深化打磨，引入 Lightroom Mobile 竖向胶片分类浏览、原图快调引擎、灵动悬浮直方图与全局磨砂玻璃浮层交互，同时完整保留 **SpektraLab-Android `v1.7.4t`** 原版双光谱胶片引擎与全部后期能力。
 
 > **上游基线**：基于 [`SAINTTaiYi/SpektraLab-Android`](https://github.com/SAINTTaiYi/SpektraLab-Android)（commit `b17e73b` / tag `v1.7.4t`）  
-> **当前版本**：`1.7.4t-lr2`（`versionCode = 840`）  
+> **当前版本**：`1.7.4t-lr2.1`（`versionCode = 846`）  
 > **修改范围**：仅 Android UI / 交互层与 Windows 构建脚本；C++ / Vulkan / Halide 引擎及 `CC BY-SA 4.0` 光谱数据未改动  
 > **公开源码仓库**：<https://github.com/waisiwei17/SpektraLab-Android>  
 > **架构与维护手册（供开发者与 AI 阅读）**：详见 [**`MAINTENANCE.md`**](MAINTENANCE.md)  
@@ -11,12 +11,40 @@
 
 ---
 
-## 直接下载可安装 APK（v1.7.4t-lr2）
+## 直接下载可安装 APK（v1.7.4t-lr2.1）
 
-- **GitHub Release 页面**：<https://github.com/waisiwei17/SpektraLab-Android/releases/tag/v1.7.4t-lr2>
-- **APK 直链下载**：[`SpektraLab-1.7.4t-lr2.apk`](https://github.com/waisiwei17/SpektraLab-Android/releases/download/v1.7.4t-lr2/SpektraLab-1.7.4t-lr2.apk)
-- **架构与系统要求**：`arm64-v8a`，Android 7.0+（`minSdkVersion 24` / `targetSdkVersion 36`，`versionCode = 840`）
-- **安装提示**：使用本地调试签名证书（`CN=SpektraLab UI Dev`）进行 v1/v2/v3 签名；若此前安装过官方原版签名包，请先卸载原版再安装；若此前安装的是同一签名生成的 `v1.7.4t-lr-ui` 则可直接覆盖或卸载重装。
+- **GitHub Release 页面**：<https://github.com/waisiwei17/SpektraLab-Android/releases/tag/v1.7.4t-lr2.1>
+- **APK 直链下载**：[`SpektraLab-1.7.4t-lr2.1.apk`](https://github.com/waisiwei17/SpektraLab-Android/releases/download/v1.7.4t-lr2.1/SpektraLab-1.7.4t-lr2.1.apk)
+- **架构与系统要求**：`arm64-v8a`，Android 7.0+（`minSdkVersion 24` / `targetSdkVersion 36`，`versionCode = 846`）
+- **安装提示**：使用本地调试签名证书（`CN=SpektraLab UI Dev`）进行 v1/v2/v3 签名；若此前安装过官方原版签名包，请先卸载原版再安装；若此前安装的是同一签名生成的 `v1.7.4t-lr-ui` / `v1.7.4t-lr2` 及测试版则可直接覆盖升级。
+
+---
+
+## v1.7.4t-lr2.1 更新说明（2026-11-29）
+
+本次发布汇总整合自 `v1.7.4t-lr2` 以来的全部 UI 重构、交互打磨与稳定性修复：
+
+1. **Lightroom Mobile 风格竖向胶片分类浏览器与预设页（[`LrFilmBrowserView.java`](app/src/main/java/app/spektralab/ui/LrFilmBrowserView.java)）**：
+   - 将原横向胶片卡片条重构为 LR 风格 **「分类 / 全部 / 预设」** 竖向浏览界面：
+     - 一级「分类」采用左方图 + 标题 + 数量 + 右箭头竖向卡片布局，首项「全部」默认以 `CineStill 800T` 为代表图标，第二项为「色彩」，其下接黑白、反转、电影及各胶片厂牌，点击丝滑推入二级竖向胶片列表（顶部带 `‹ 返回分类`）。
+     - 在胶片列表再次点击当前已选胶片，可直接在行下原地展开/收起 **内联「胶片强度」滑杆**。
+     - 「预设」标签支持直接浏览应用「电脑版基准」与已保存用户预设，或点击右上角 `+ 保存当前`。
+2. **光学「原图快调」引擎、SPK 视图层零重渲与可滚动顶条（[`LrOpticsPreview.java`](app/src/main/java/app/spektralab/ui/LrOpticsPreview.java)）**：
+   - 新增独立多线程 CPU 预览引擎（`860px` 拖拽 / `1600px` 停手双档源像素缓存 + 双缓冲 `Bitmap`），支持相机曝光、线性白平衡、曝光/高光阴影/黑白场、5 通道三次样条曲线、8 色域 HSL、4 区色彩分级、暗角、局部径向蒙版与纹理/锐化的毫秒级预览；只要已导入照片即可先调原图再选胶片。
+   - **「⚡ 原图快调 / 成片直调」** 切换胶囊与「渲染胶片 / 重置」合并为随子页内容一起滚动的顶部状态条，向上翻阅调参时自动滑出让出完整视野，常规抽屉限高提升至 `248dp`；同时在 `LrSubBar` 二级胶囊下方新增已修改子页强调色圆点指示。
+   - 保留 SPK 引擎渲染后的原生 `g_result` 缓冲实现视图层零重渲复用（~20ms）；修复在「光学 → 原图快调」调整后直接点击 **「渲染胶片」** 无反应的问题，一键直达 SPK/FOTU 胶片成片合成并实时更新「渲染胶片 ↔ 已合成」状态与提示。
+3. **紧凑高透「灵动悬浮直方图」与全局 ~88% 暗室磨砂玻璃操作菜单**：
+   - **灵动悬浮直方图（[`HistogramView.java`](app/src/main/java/app/spektralab/ui/HistogramView.java)）**：尺寸缩小至 **`104×38dp`**（较旧版 `148×54dp` 占地面积减半），采用高透暗色毛玻璃底板（`0x5E101016`）与半透发光 RGB 轮廓；支持**单击一键折叠为 `36×24dp` 迷你实时波形胶囊**（含过曝/欠曝角标点）、**单指按住拖拽磁吸画布四角避让主体**（自动避开顶栏徽章与右下按钮并持久化记忆），拖动滑杆时自动淡化至 `0.48` 透明度、裁剪模式自动隐去。
+   - **~88% 不透明度微透磨砂玻璃菜单**：放开竖屏画布底部裁剪并将工具抽屉、底栏、二级胶囊栏及全部底部弹窗统一为 ~88% 不透明暗室磨砂玻璃质感（带顶部微光描边），并在拖动滑杆时固定画布不下滑、淡出外围抽屉壳层，照片全程不被遮挡。
+4. **交互重构与多图 / 持久化稳定性修复**：
+   - **右下角改为单击切换按钮（「看原图」↔「恢复胶片 / 恢复效果」）**：移除原 `↔` 按钮混合短按分屏与长按看原图引起的无响应与状态反转缺陷，改为单手轻点即刻切换纯原图/胶片模拟（保留内存成片缓存零耗时切回，兼容 SPK、FOTU 与原图快调）。
+   - **根治「冲印 → 胶片强度」拖动卡顿并补全持久化**：拖动期间仅丝滑刷新百分比（支持 SPK / FOTU 双引擎及内联强度），松手后后台异步混合；修复 `Look` 恢复与分享遗漏 `filmStrength` 问题，并为全量 `rangeRow` 补齐点击数字精准输入。
+   - **修复多图导入切换时胶片选择页显示/渲染上一张照片缩略图**：引入 `frameLoading` 互斥门控，并在切图修改 `sourceUri` 前立即停止后台预取、清理旧 `session` 与像素缓冲，全链路绑定不可变 `(Uri, epoch, session, rawPath)` 快照并增加 URI 哈希防同名文件覆盖。
+   - **修复图库编辑记录重启丢失**：引入 `editorFrameLoaded` 门控防止冷启空状态覆写已保存 `Look`，`onPause()` 改为同步 `commit()` 落盘，`scheduleUndo()` 联动持久化，补全非胶片修改判定及 `tryHealFrameUri()` 临时 URI 本地自愈。
+5. **暂时隐藏前端「自动曝光 / 原图提亮」入口（保留完整底层模块）**：
+   - 鉴于当前自动曝光策略仍在调优，通过 `ENABLE_AUTO_EXPOSURE_UI = false` 暂时隐藏「胶片与相纸」顶栏测光 / `AUTO` 按钮（`meterChip`）与「光学 → 亮度」/设置页中的「原图提亮 · 自动」（`rawAutoBright`）入口，并屏蔽非 RAW 照片历史测光残留；**底层测光/自动曝光代码模块与 RAW 线性显影基线已完整保留**，后续版本完善效果后可随时重新启用（详见 [`MAINTENANCE.md`](MAINTENANCE.md)）。
+6. **核心 UI 控件模块化拆分**：
+   - 将 `DialBar`（含 `Ticker` 拨盘音效）、`CompareView`（最高 `16×` 缩放对比画布）、`HistogramView`、`CappedScroll`、`LrFilmBrowserView`、`LrOpticsPreview` 等抽离为 `app/spektralab/ui/` 下共 **14 个独立 Java 类**，大幅精简 `MainActivity.java` 并保持纯代码构图零 XML/零 `R.*`。
 
 ---
 
@@ -76,7 +104,7 @@
 ```
 
 打包完成后，可安装 APK 输出在：
-`app\build\SpektraLab-ui-signed.apk`（`versionName = 1.7.4t-lr2`，`versionCode = 840`）
+`app\build\SpektraLab-ui-signed.apk`（`versionName = 1.7.4t-lr2.1`，`versionCode = 846`；根目录同步提供 `SpektraLab-1.7.4t-lr2.1.apk`）
 
 ---
 

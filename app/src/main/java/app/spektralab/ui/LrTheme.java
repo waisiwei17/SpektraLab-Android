@@ -38,6 +38,11 @@ public final class LrTheme {
     public static final int BG_CARD_PRESSED = 0xFF2F2F38;
     public static int BG_CARD_ACTIVE        = 0xFF1E324A;
 
+    public static final int BG_SHEET_GLASS  = 0xE01A1A20;
+    public static final int BG_BAR_GLASS    = 0xE8141418;
+    public static final int BG_CARD_GLASS   = 0xBF26262E;
+    public static int BG_CARD_ACTIVE_GLASS  = 0xD41E324A;
+
     public static int ACCENT                = 0xFF3897F0;
     public static int ACCENT_LIGHT          = 0xFF5FB0FF;
     public static int ACCENT_DIM            = 0x3D3897F0;
@@ -64,26 +69,29 @@ public final class LrTheme {
 
     public static void applyAccent(String mode) {
         if (ACCENT_AMBER.equals(mode)) {
-            currentAccent  = ACCENT_AMBER;
-            ACCENT         = 0xFFF59E0B;
-            ACCENT_LIGHT   = 0xFFFBBF24;
-            ACCENT_DIM     = 0x3DF59E0B;
-            BG_CARD_ACTIVE = 0xFF352815;
-            RIPPLE_ACCENT  = 0x33F59E0B;
+            currentAccent        = ACCENT_AMBER;
+            ACCENT               = 0xFFF59E0B;
+            ACCENT_LIGHT         = 0xFFFBBF24;
+            ACCENT_DIM           = 0x3DF59E0B;
+            BG_CARD_ACTIVE       = 0xFF352815;
+            BG_CARD_ACTIVE_GLASS = 0xD4352815;
+            RIPPLE_ACCENT        = 0x33F59E0B;
         } else if (ACCENT_ICE.equals(mode)) {
-            currentAccent  = ACCENT_ICE;
-            ACCENT         = 0xFF7DD3FC;
-            ACCENT_LIGHT   = 0xFFBAE6FD;
-            ACCENT_DIM     = 0x387DD3FC;
-            BG_CARD_ACTIVE = 0xFF1D2D3A;
-            RIPPLE_ACCENT  = 0x337DD3FC;
+            currentAccent        = ACCENT_ICE;
+            ACCENT               = 0xFF7DD3FC;
+            ACCENT_LIGHT         = 0xFFBAE6FD;
+            ACCENT_DIM           = 0x387DD3FC;
+            BG_CARD_ACTIVE       = 0xFF1D2D3A;
+            BG_CARD_ACTIVE_GLASS = 0xD41D2D3A;
+            RIPPLE_ACCENT        = 0x337DD3FC;
         } else {
-            currentAccent  = ACCENT_BLUE;
-            ACCENT         = 0xFF3897F0;
-            ACCENT_LIGHT   = 0xFF5FB0FF;
-            ACCENT_DIM     = 0x3D3897F0;
-            BG_CARD_ACTIVE = 0xFF1E324A;
-            RIPPLE_ACCENT  = 0x333897F0;
+            currentAccent        = ACCENT_BLUE;
+            ACCENT               = 0xFF3897F0;
+            ACCENT_LIGHT         = 0xFF5FB0FF;
+            ACCENT_DIM           = 0x3D3897F0;
+            BG_CARD_ACTIVE       = 0xFF1E324A;
+            BG_CARD_ACTIVE_GLASS = 0xD41E324A;
+            RIPPLE_ACCENT        = 0x333897F0;
         }
     }
 
@@ -129,6 +137,79 @@ public final class LrTheme {
                 0f, 0f
         });
         return d;
+    }
+
+    public static Drawable topRoundedGlassSheet(final int fill, final int topRimColor,
+                                                final float topRadiusPx, final int strokePx) {
+        return new Drawable() {
+            private final android.graphics.Paint fillPaint =
+                    new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint rimPaint =
+                    new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path fillPath = new android.graphics.Path();
+            private final android.graphics.Path rimPath = new android.graphics.Path();
+            private final android.graphics.RectF rect = new android.graphics.RectF();
+            private final float[] radii = new float[]{
+                    topRadiusPx, topRadiusPx,
+                    topRadiusPx, topRadiusPx,
+                    0f, 0f,
+                    0f, 0f
+            };
+            private int alpha = 255;
+
+            {
+                fillPaint.setStyle(android.graphics.Paint.Style.FILL);
+                fillPaint.setColor(fill);
+                rimPaint.setStyle(android.graphics.Paint.Style.STROKE);
+                rimPaint.setColor(topRimColor);
+                rimPaint.setStrokeWidth(Math.max(1f, strokePx));
+            }
+
+            @Override
+            public void draw(android.graphics.Canvas c) {
+                final android.graphics.Rect b = getBounds();
+                final float w = b.width(), h = b.height();
+                if (w <= 0f || h <= 0f) return;
+                final float r = Math.min(topRadiusPx, Math.min(w * 0.5f, h));
+
+                fillPaint.setAlpha(Math.round(Color.alpha(fill) * (alpha / 255f)));
+                rect.set(b.left, b.top, b.right, b.bottom);
+                fillPath.reset();
+                fillPath.addRoundRect(rect, radii, android.graphics.Path.Direction.CW);
+                c.drawPath(fillPath, fillPaint);
+
+                if (strokePx > 0 && Color.alpha(topRimColor) > 0 && r > 0f) {
+                    final float half = Math.max(0.5f, strokePx * 0.5f);
+                    rimPaint.setAlpha(Math.round(Color.alpha(topRimColor) * (alpha / 255f)));
+                    rimPath.reset();
+                    rimPath.moveTo(b.left + half, b.top + r);
+                    rect.set(b.left + half, b.top + half, b.left + 2f * r, b.top + 2f * r);
+                    rimPath.arcTo(rect, 180f, 90f, false);
+                    rimPath.lineTo(b.right - r, b.top + half);
+                    rect.set(b.right - 2f * r, b.top + half, b.right - half, b.top + 2f * r);
+                    rimPath.arcTo(rect, 270f, 90f, false);
+                    c.drawPath(rimPath, rimPaint);
+                }
+            }
+
+            @Override
+            public void setAlpha(int a) {
+                alpha = a;
+                invalidateSelf();
+            }
+
+            @Override
+            public void setColorFilter(android.graphics.ColorFilter cf) {
+                fillPaint.setColorFilter(cf);
+                rimPaint.setColorFilter(cf);
+                invalidateSelf();
+            }
+
+            @Override
+            public int getOpacity() {
+                return android.graphics.PixelFormat.TRANSLUCENT;
+            }
+        };
     }
 
     public static GradientDrawable oval(int fill, int stroke, int strokePx) {

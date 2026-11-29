@@ -47,6 +47,7 @@ public final class LrBottomBar extends FrameLayout {
 
     private int activeIndex = 0;
     private boolean expandedState = false;
+    private boolean translucentMode = true;
     private ValueAnimator travelAnim;
 
     private float touchDownX, touchDownY;
@@ -55,7 +56,7 @@ public final class LrBottomBar extends FrameLayout {
     public LrBottomBar(Context c, Typeface hanFace, OnTabTapListener listener) {
         super(c);
         this.listener = listener;
-        setBackgroundColor(LrTheme.BG_BAR);
+        setBackgroundColor(LrTheme.BG_BAR_GLASS);
 
         final View divider = new View(c);
         divider.setBackgroundColor(LrTheme.DIVIDER);
@@ -177,7 +178,14 @@ public final class LrBottomBar extends FrameLayout {
         }
     }
 
+    public void setTranslucentMode(boolean translucent) {
+        if (translucentMode == translucent) return;
+        translucentMode = translucent;
+        setBackgroundColor(translucent ? LrTheme.BG_BAR_GLASS : LrTheme.BG_BAR);
+    }
+
     public void refreshTheme() {
+        setBackgroundColor(translucentMode ? LrTheme.BG_BAR_GLASS : LrTheme.BG_BAR);
         indicator.setBackground(LrTheme.roundRect(LrTheme.ACCENT, LrTheme.dpF(getContext(), 1.5f)));
         setSelection(activeIndex, expandedState, false);
     }

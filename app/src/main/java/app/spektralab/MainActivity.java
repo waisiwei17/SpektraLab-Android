@@ -36,12 +36,18 @@ import app.spektralab.engine.FotuFilm;
 import app.spektralab.engine.GpsExif;
 import app.spektralab.engine.JpegExif;
 import app.spektralab.engine.TiffExif;
+import app.spektralab.ui.CappedScroll;
+import app.spektralab.ui.CompareView;
+import app.spektralab.ui.DialBar;
+import app.spektralab.ui.HistogramView;
 import app.spektralab.ui.LocalSpotOverlay;
 import app.spektralab.ui.LrAnim;
 import app.spektralab.ui.LrBottomBar;
+import app.spektralab.ui.LrFilmBrowserView;
 import app.spektralab.ui.LrIcons;
 import app.spektralab.ui.LrLibraryItem;
 import app.spektralab.ui.LrLibraryView;
+import app.spektralab.ui.LrOpticsPreview;
 import app.spektralab.ui.LrSubBar;
 import app.spektralab.ui.LrTheme;
 import java.io.InputStream;
@@ -376,6 +382,13 @@ public class MainActivity extends Activity {
     /** The metering choice: the mode's name in a square, thin-bordered box. */
     private TextView meterChip;
     /**
+     * UI gate for automatic exposure / auto-brightening controls.
+     * Kept false while auto-exposure quality is being refined; all underlying
+     * methods (`showMeterPicker`, `setMeterMethod`, `refreshMeterChip`, `METER_*`,
+     * `rawAutoBright`, `refreshOriginalView`, and native `auto_exposure`) remain intact.
+     */
+    private static final boolean ENABLE_AUTO_EXPOSURE_UI = false;
+    /**
      * **Which engine the shelf develops with.** "spk" or "fotu".
      *
      * <p>Not a per-card question any more. The two machines are not
@@ -656,6 +669,7 @@ public class MainActivity extends Activity {
                 getSharedPreferences("ui", MODE_PRIVATE);
         LrTheme.applyAccent(bootUiPrefs.getString("lr_accent", LrTheme.ACCENT_BLUE));
         LrTheme.hapticsEnabled = bootUiPrefs.getBoolean("haptics", true);
+        opticsSourceMode = bootUiPrefs.getBoolean("optics_source_mode", true);
         applyPalette(true);
         // **Before the first layout**, so a phone held sideways builds the two
         // columns once instead of building the portrait tree and re-parenting it.
@@ -941,6 +955,7 @@ public class MainActivity extends Activity {
         UI_STAGE      = LrTheme.BG_CANVAS;
         UI_ON_CANVAS  = LrTheme.ON_CANVAS;
         UI_TOGGLE_OFF = LrTheme.TOGGLE_OFF;
+        CappedScroll.fadeColor = 0xB018181E;
     }
 
     /** The unchecked outline of a `Square`; see `applyPalette`. */
@@ -1200,6 +1215,7 @@ public class MainActivity extends Activity {
     private View filmPaperRow;
     /** 货架卡片的容器：竖屏装着那个横向滚动器，横屏直接装两列网格。 */
     private android.widget.FrameLayout filmShelfHost;
+    private LrFilmBrowserView lrFilmBrowser;
 
     // ------------------------------------------------------- 胶片货架：网格视图
     //
@@ -1291,896 +1307,6 @@ public class MainActivity extends Activity {
      * from its own gesture, and the app's rows send their delta from there
      * (one JNI call per gesture rather than one per hundredth of a stop).
      */
-    /**
-     * The detent click, ported from the reference's own synthesiser.
-     *
-     * <p>Their `axis-lines` module builds it, not a sample file: 40 ms of noise
-     * through a 4 kHz biquad high-pass, plus two sine partials at 5.2 and
-     * 7.4 kHz, each decaying in well under a millisecond, then normalised to
-     * peak. Five variants differ only in pitch and decay -- `line` for a notch,
-     * `fine` for one under the magnifier, `close` for the settle -- and each
-     * play is pitch-shifted by a random 2 %, so a drag never sounds like a
-     * machine gun.
-     *
-     * <p>Their rate limiter is here too: **60 ms minimum between clicks**, and a
-     * click asked for inside that window is deferred to its end rather than
-     * dropped, which is why a fast drag reads as a roll and not as silence.
-     */
-    private static final class Ticker {
-        private static final int LINE = 0, MONTH = 1, TRAVEL = 2, FINE = 3, CLOSE = 4;
-        private static final float[] PITCH = {1.0f, 0.88f, 1.08f, 1.5f, 1.2f};
-        private static final float[] DECAY = {1.0f, 1.2f, 0.8f, 0.7f, 0.85f};
-        private static final float[] LEVEL = {1.0f, 1.1f, 0.5f, 0.55f, 0.4f};
-        // Their 0.2 is a WebAudio mix level; on a phone speaker that is inaudible
-        // under any ambient noise. The waveform is normalised, so this is the
-        // only gain there is.
-        private static final float MASTER = 0.85f;
-        private static final long MIN_GAP_MS = 60;
-
-        private static Ticker shared;
-        private final android.media.SoundPool pool;
-        private final int[] ids = new int[5];
-        private long lastAt = -10000;
-        private int pending = -1;
-
-        static Ticker of(android.content.Context c) {
-            if (shared == null) shared = new Ticker(c.getApplicationContext());
-            return shared;
-        }
-
-        private Ticker(android.content.Context c) {
-            android.media.SoundPool p = null;
-            try {
-                // **No "touch sounds" gate.** This is the app's own control, and
-                // gating it on a system switch meant silence on every ROM that
-                // ships that switch off -- which is most of them.
-                {
-                    p = new android.media.SoundPool.Builder()
-                            .setMaxStreams(4)
-                            .setAudioAttributes(new android.media.AudioAttributes.Builder()
-                                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                    .build())
-                            .build();
-                    final java.io.File dir = c.getCacheDir();
-                    for (int i = 0; i < 5; ++i) {
-                        final java.io.File f = new java.io.File(dir, "detent-" + i + "-v2.wav");
-                        if (!f.isFile() || f.length() < 64) write(f, 44100, PITCH[i], DECAY[i]);
-                        ids[i] = p.load(f.getAbsolutePath(), 1);
-                    }
-                }
-            } catch (Throwable t) {
-                p = null;
-            }
-            pool = p;
-            // One line the device can prove it with, if a click is ever silent.
-            try {
-                if (p == null || ids[0] == 0) {
-                    DebugSink.report("dial-sound", "the detent click did not load",
-                            "pool=" + (p != null) + " id=" + ids[0] + " wav="
-                                    + new java.io.File(c.getCacheDir(), "detent-0-v2.wav").length());
-                }
-            } catch (Throwable ignored) { }
-        }
-
-        private boolean armed;
-
-        void play(int kind) {
-            if (pool == null || ids[kind] == 0) return;
-            final long now = android.os.SystemClock.uptimeMillis();
-            final long gap = now - lastAt;
-            if (gap < MIN_GAP_MS) {
-                // Deferred, not dropped: one more at the end of the window.
-                if (pending < 0) {
-                    pending = kind;
-                    android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-                    h.postDelayed(() -> {
-                        final int k = pending;
-                        pending = -1;
-                        if (k >= 0) play(k);
-                    }, MIN_GAP_MS - gap + 1);
-                }
-                return;
-            }
-            lastAt = now;
-            try {
-                final float rate = PITCH[kind] * (float) (1 + (Math.random() - 0.5) * 0.04);
-                final int stream = pool.play(ids[kind], MASTER * LEVEL[kind],
-                        MASTER * LEVEL[kind], 0, 0, Math.max(0.5f, Math.min(2f, rate)));
-                if (!armed) {
-                    armed = true;
-                    try {
-                        DebugSink.report("dial-sound", "first detent click",
-                                "id=" + ids[kind] + " stream=" + stream + " vol=" + MASTER);
-                    } catch (Throwable ignored) { }
-                }
-            } catch (Throwable ignored) { }
-        }
-
-        /** Their sample generator, one buffer per variant. */
-        private static void write(java.io.File out, int rate, float pitch, float decay)
-                throws java.io.IOException {
-            final int n = Math.round(rate * 0.04f * Math.max(1f, decay));
-            final float[] buf = new float[n];
-            final double w = 2 * Math.PI * 4000 * pitch / rate;
-            final double cos = Math.cos(w);
-            final double sin = Math.sin(w) / 1.4142135623730951;
-            final double b0 = (1 + cos) / 2, b1 = -(1 + cos), b2 = (1 + cos) / 2;
-            final double a0 = 1 + sin, a1 = -2 * cos, a2 = 1 - sin;
-            double x1 = 0, x2 = 0, y1 = 0, y2 = 0, peak = 0;
-            final float[][] partials = {{5200f, 0.8f, 0.6f}, {7400f, 0.5f, 0.4f}};
-            for (int i = 0; i < n; ++i) {
-                final float t = i / (float) rate;
-                final double x = Math.random() * 2 - 1;
-                final double y = (b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
-                x2 = x1; x1 = x; y2 = y1; y1 = y;
-                double v = 0.5 * y * Math.exp(-t / (0.25 * decay / 1000.0)) * 3;
-                for (float[] q : partials) {
-                    v += q[2] * Math.sin(2 * Math.PI * q[0] * pitch * t)
-                            * Math.exp(-t / (q[1] * decay / 1000.0));
-                }
-                buf[i] = (float) (v * Math.min(1, t / 1e-4));
-                peak = (float) Math.max(peak, Math.abs(buf[i]));
-            }
-            final int fade = Math.max(1, Math.round(n * 0.005f));
-            for (int i = 0; i < fade; ++i) buf[n - 1 - i] *= i / (float) fade;
-            final float norm = peak == 0 ? 1f : (float) peak;
-            final int bytes = n * 2;
-            try (java.io.DataOutputStream o = new java.io.DataOutputStream(
-                    new java.io.BufferedOutputStream(new java.io.FileOutputStream(out), 4096))) {
-                o.writeBytes("RIFF"); o.writeInt(Integer.reverseBytes(36 + bytes));
-                o.writeBytes("WAVEfmt "); o.writeInt(Integer.reverseBytes(16));
-                o.writeShort(Short.reverseBytes((short) 1));
-                o.writeShort(Short.reverseBytes((short) 1));
-                o.writeInt(Integer.reverseBytes(rate));
-                o.writeInt(Integer.reverseBytes(rate * 2));
-                o.writeShort(Short.reverseBytes((short) 2));
-                o.writeShort(Short.reverseBytes((short) 16));
-                o.writeBytes("data"); o.writeInt(Integer.reverseBytes(bytes));
-                for (float v : buf) {
-                    o.writeShort(Short.reverseBytes((short) Math.round(v / norm * 32767f)));
-                }
-            }
-        }
-    }
-
-    /**
-     * The reference's ruler, ported.
-     *
-     * <p>**Their geometry, not a squeezed version of it.** One notch is 12 dp of
-     * screen and there are 96 of them across the range, so the scale is longer
-     * than the window and scrolls under a pointer that never moves -- which is
-     * the whole point of their strip: passing notches, not a track. Drawing 96
-     * notches into one screen width (the previous attempt) is a comb, and
-     * drawing 24 is a row of stops; neither is a ruler.
-     *
-     * <p>**The ruler snaps to the notches, the value does not.** `target` is a
-     * whole notch and the marker springs to it with their constants
-     * (`v += (ω²(target-x) - 2ζω·v)·dt`, ω = 0.026/ms, ζ = 0.7, dt ≤ 8 ms), so a
-     * notch always ends up exactly under the pointer -- no more value stranded
-     * between two of them. What the parameter receives is the notch value, and
-     * 1/96 of a range is 0.04 EV: fine enough to read as continuous.
-     *
-     * <p>**The value prints over the whole activity**, not inside the row: the
-     * row's height is the picture's height, and buying a text line with it was
-     * the wrong trade.
-     */
-    /**
-     * Whether the entrance animations play.
-     *
-     * <p>Static because `DialBar` is: every panel helper builds one, and a
-     * static class cannot reach the Activity's preferences. `arrivalAnim()`
-     * keeps it in step, and the first panel is built after that has run.
-     */
-    private static volatile boolean arrivalAnimOn = true;
-
-    private static final class DialBar extends SeekBar {
-        /**
-         * **A lock of the page's own.** `setEnabled` is re-asserted by
-         * `setOpticsUnlocked` on every render and every state change
-         * (`setEnabledDeepExcept(..., unlocked, null)`), so a row greyed out by
-         * the latitude tier came back live the moment the picture finished: the
-         * label stayed grey -- nothing else writes a text colour -- while the
-         * thumb moved. This field is written by `gateEnabled` and read by
-         * `onTouchEvent`, and by nothing else.
-         */
-        boolean latLocked;
-        /** Fired when a drag really starts / ends; the panel folds to one row. */
-        static java.util.function.Consumer<DialBar> onDragStart, onDragEnd;
-        /** Notches across the range, and how many of them make a major tick. */
-        private static final int kSteps = 96, kMajor = 4, kClickEvery = 2;
-
-        /**
-         * 两套样子，一个值。
-         *
-         * <p>`STYLE_RULER` 是原来的：一列刻度在固定指针下滑过去，数字只在按住
-         * 时露出来。`STYLE_TRACK` 是 coss 的 `p-slider-5`（Track with ticks）：
-         * 一条轨 + 拇指，刻度与数字**一直**印在下面。**只有画法和手指落点的
-         * 映射不同** —— 吸附、弹簧、读数、咔哒、双击归位全部共用。
-         *
-         * <p>静态的，因为设置页改一次要立刻作用到所有已经建好的 bar（它们各自
-         * 在 `onDraw` 里读这个值）。
-         */
-        static final int STYLE_RULER = 0, STYLE_TRACK = 1;
-        private static volatile int style = STYLE_RULER;
-
-        static void setStyle(int s) { style = s == STYLE_TRACK ? STYLE_TRACK : STYLE_RULER; }
-        /** Screen pitch of one notch, and the unit their formulas are written in. */
-        private static final float kPitchDp = 12f, kUnitDp = 14f;
-        private static final long kHoldMs = 360;
-        /** Their spring, per millisecond, and their release projection. */
-        private static final float OMEGA = 0.026f, ZETA = 0.7f, PROJECT_MS = 150f;
-
-        /** Set by the activity once: prints the value over everything, on the
-         *  anchor's centre, with the dial's own spring and fade. */
-        interface Readout { void show(android.view.View anchor, String text, float pop, float alpha); }
-        static Readout readout;
-
-        private static android.os.Vibrator vibrator;
-
-        private final float d;
-        private final int thumbSlop;
-
-        /**
-         * **White, while the row is the only thing on the canvas.**
-         *
-         * <p>During a drag the panel is transparent and the picture is behind
-         * the slider: the accent blue has nothing to sit on, and a paper card
-         * behind the row was both ugly and -- because it added padding -- moved
-         * the slider down out from under the finger. The row keeps its place
-         * and changes colour instead.
-         */
-        boolean light;
-        private final android.graphics.Paint paint =
-                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final android.graphics.RectF rect = new android.graphics.RectF();
-        private final android.os.Handler handler = new android.os.Handler(
-                android.os.Looper.getMainLooper());
-
-        private SeekBar.OnSeekBarChangeListener listener;
-        private java.util.function.IntFunction<String> format;
-        private Ticker ticker;
-
-        /**
-         * The entrance: notches arriving from both ends inwards, one by one,
-         * meeting under the pointer, then one burst of light.
-         *
-         * <p>`introT < 0` is idle. Everything below is a per-circle rank and a
-         * short hot window, so a notch that has just landed is visibly taller
-         * and bluer than the ones already settled -- that is the "一根一根跳动",
-         * and without it the arrival is a wave with no beat.
-         */
-        private float introT = -1f;
-        private float glowA;
-        private android.animation.ValueAnimator introAnim;
-        private android.graphics.Shader glowShader;
-        private android.graphics.Shader haloShader;
-        private float haloR = -1f;
-        /** Which entrance owns the pending start; an older one is a no-op. */
-        private int introGen;
-
-        static final int MS_TICK = 760, MS_GLOW = 620, MS_START = 100;
-        /** How long a notch stays hot after it lands, as a fraction of the run. */
-        static final float kHot = 0.14f;
-
-        /** Replay the entrance. Called when the page carrying this bar arrives. */
-        void startIntro() {
-            if (introAnim != null) { introAnim.cancel(); introAnim = null; }
-            final int gen = ++introGen;
-            if (style == STYLE_TRACK || !arrivalAnimOn) {
-                introT = -1f;
-                glowA = 0f;
-                invalidate();
-                return;
-            }
-            introT = 0f;
-            glowA = 0f;
-            // The row it sits in is still fading at t = 0; a beat that starts
-            // under a half-transparent row is wasted. The generation check keeps
-            // a second arrival from leaving two entrances running at once.
-            handler.postDelayed(() -> { if (gen == introGen) runIntro(); }, MS_START);
-        }
-
-        private void runIntro() {
-            if (introT < 0f) return;
-            final android.animation.ValueAnimator a =
-                    android.animation.ValueAnimator.ofFloat(0f, 1f);
-            a.setDuration(MS_TICK);
-            a.setInterpolator(new android.view.animation.LinearInterpolator());
-            a.addUpdateListener(an -> { introT = (Float) an.getAnimatedValue(); invalidate(); });
-            a.addListener(new android.animation.AnimatorListenerAdapter() {
-                private boolean cancelled;
-                @Override public void onAnimationCancel(android.animation.Animator x) {
-                    cancelled = true;
-                }
-                @Override public void onAnimationEnd(android.animation.Animator x) {
-                    if (cancelled) { introT = -1f; glowA = 0f; invalidate(); return; }
-                    // Every notch is in: the bar takes a breath of light and
-                    // then behaves like a bar.
-                    final android.animation.ValueAnimator g =
-                            android.animation.ValueAnimator.ofFloat(1f, 0f);
-                    g.setDuration(MS_GLOW);
-                    g.setInterpolator(EASE_OUT);
-                    g.addUpdateListener(an -> {
-                        final float p = (Float) an.getAnimatedValue();
-                        // **An exponential tail, not a linear ramp.** With
-                        // `1 - p` and an ease-out clock the light was 87 % gone
-                        // after 100 ms and the rest was invisible, which read as
-                        // the glow being switched off. `exp(-3.4 p)` keeps a
-                        // long, even fall; the 0.033 floor is subtracted so the
-                        // last frame is exactly zero and there is no step.
-                        glowA = (float) Math.max(0.0, (Math.exp(-3.4 * p) - 0.033) / 0.967);
-                        // **Let the last notch come back down.** Freezing
-                        // `introT` at 1 held the pair under the pointer at full
-                        // `pop` for the whole burst -- 95 % taller and 55 %
-                        // wider, held steady, which is the slab that was
-                        // reported as "the centre tick turns into a rectangle".
-                        introT = 1f + 0.30f * p;
-                        invalidate();
-                    });
-                    g.addListener(new android.animation.AnimatorListenerAdapter() {
-                        @Override public void onAnimationEnd(android.animation.Animator y) {
-                            introT = -1f;
-                            glowA = 0f;
-                            invalidate();
-                        }
-                    });
-                    g.start();
-                }
-            });
-            introAnim = a;
-            a.start();
-        }
-
-        /** Where the marker is drawn (springs), and which notch it is on. */
-        private float pos;
-        private float vel;                 // notches per millisecond
-        private int target;
-        private boolean selfDriven;
-        private float downX, downY, posAtDown;
-        private boolean tracking, dragging, focused, movedWhileDown, touching;
-        private long lastUpMs, lastHapticAt, lastMoveAt;
-        private int lastMajor, resetProgress = -1;
-        private Runnable onReset;
-        private float valueAlpha, pop = 1f, popVel;
-        private long lastFrameAt;
-
-        private final Runnable reveal = new Runnable() {
-            @Override public void run() {
-                if (!tracking) return;
-                focused = true;
-                haptic(true);
-                if (ticker != null) ticker.play(Ticker.LINE);
-                startAnim();
-                invalidate();
-            }
-        };
-
-        private final Runnable anim = new Runnable() {
-            @Override public void run() {
-                final long now = android.os.SystemClock.uptimeMillis();
-                final float dtMs = Math.min(8f, Math.max(1f, now - lastFrameAt));
-                lastFrameAt = now;
-                boolean more = false;
-
-                // Their spring: the marker chases the notch it is on.
-                if (Math.abs(pos - target) > 0.004f || Math.abs(vel) > 0.0004f) {
-                    vel += (OMEGA * OMEGA * (target - pos) - 2 * ZETA * OMEGA * vel) * dtMs;
-                    pos += vel * dtMs;
-                    more = true;
-                } else if (pos != target) {
-                    pos = target;
-                    vel = 0f;
-                }
-
-                final float want = (touching || focused) ? 1f : 0f;
-                if (Math.abs(valueAlpha - want) > 0.01f) {
-                    valueAlpha += (want - valueAlpha) * Math.min(1f, dtMs * 0.014f);
-                    more = true;
-                } else {
-                    valueAlpha = want;
-                }
-                final float dtS = dtMs / 1000f;
-                popVel += (900f * (1f - pop) - 26f * popVel) * dtS;
-                pop += popVel * dtS;
-                if (Math.abs(pop - 1f) > 0.004f || Math.abs(popVel) > 0.02f) more = true;
-
-                publish();
-                invalidate();
-                if (more) postOnAnimation(this);
-            }
-        };
-
-        DialBar(android.content.Context c) {
-            super(c);
-            d = c.getResources().getDisplayMetrics().density;
-            thumbSlop = (int) (26 * d);
-            setThumb(null);
-            setBackground(null);
-            setForeground(null);
-            setSplitTrack(false);
-            setFocusable(false);
-            setFocusableInTouchMode(false);
-            setClickable(false);
-            setLongClickable(false);
-            setSelected(false);
-            if (android.os.Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
-            if (vibrator == null) {
-                try {
-                    vibrator = (android.os.Vibrator) c.getApplicationContext()
-                            .getSystemService(android.content.Context.VIBRATOR_SERVICE);
-                } catch (Throwable ignored) { }
-            }
-            try {
-                ticker = Ticker.of(c);
-            } catch (Throwable ignored) { }
-        }
-
-        void setValueFormat(java.util.function.IntFunction<String> f) { format = f; }
-
-        @Override public void setOnSeekBarChangeListener(SeekBar.OnSeekBarChangeListener l) {
-            listener = l;
-            super.setOnSeekBarChangeListener(l);
-        }
-
-        void setResetTarget(int progress, Runnable action) {
-            resetProgress = progress;
-            onReset = action;
-        }
-
-        boolean isDragging() { return dragging; }
-
-        @Override public synchronized void setProgress(int progress) {
-            super.setProgress(progress);
-            if (!selfDriven) {
-                final float p = progress * kSteps / (float) Math.max(1, getMax());
-                pos = p;
-                target = Math.round(p);
-                vel = 0f;
-            }
-            invalidate();
-        }
-
-        private float pitch() { return kPitchDp * d; }
-
-        /**
-         * 指针 / 拇指的 x。
-         *
-         * <p>尺子模式是**正中**（刻度从它下面滑过去）；轨道模式是**拇指**所在
-         * 的位置 —— 双击归位就靠它判断「这一下算不算落在拇指上」。
-         */
-        private float pointerX() {
-            if (style == STYLE_TRACK) {
-                final float x0 = trackX0(), x1 = trackX1();
-                return x0 + (x1 - x0) * Math.max(0f, Math.min(1f, pos / (float) kSteps));
-            }
-            return getWidth() * 0.5f;
-        }
-
-        /** 轨道的两端（拇指半径那么宽的留白，拇指才不会被裁掉半颗）。 */
-        private float trackX0() { return Math.min(9f * d, getWidth() * 0.5f); }
-
-        private float trackX1() { return Math.max(trackX0() + 1f, getWidth() - 9f * d); }
-
-        private void startAnim() {
-            lastFrameAt = android.os.SystemClock.uptimeMillis();
-            postOnAnimation(anim);
-        }
-
-        /** Hand the current text to the floating readout, if there is one. */
-        private void publish() {
-            if (readout == null || format == null) return;
-            final String text = format.apply(Math.round(target * getMax() / (float) kSteps));
-            try {
-                readout.show(this, text, pop, valueAlpha);
-            } catch (Throwable ignored) { }
-        }
-
-        // --- input ------------------------------------------------------------
-
-        @Override public boolean onTouchEvent(android.view.MotionEvent ev) {
-            if (latLocked || !isEnabled()) return false;
-            switch (ev.getActionMasked()) {
-                case android.view.MotionEvent.ACTION_DOWN: {
-                    downX = ev.getX();
-                    downY = ev.getY();
-                    // **Anywhere on the bar starts a drag.** This used to refuse
-                    // a touch that was not within `thumbSlop` of the pointer --
-                    // the dial's own centre -- so the marks either side of it,
-                    // which are what the eye reads as the thing to grab, did
-                    // nothing. The drag is *relative* (the value moves by what
-                    // the finger moves), so a touch at the far edge does not
-                    // yank the number to that edge.
-                    final float hitSlop = style == STYLE_TRACK ? 36f * d : thumbSlop;
-                    final boolean onPointer = Math.abs(downX - pointerX()) <= hitSlop;
-                    final long now = android.os.SystemClock.uptimeMillis();
-                    // The double tap that puts a value back stays on the pointer:
-                    // letting it fire anywhere would turn a quick second drag
-                    // from the edge into a silent reset.
-                    if (onPointer && resetProgress >= 0 && now - lastUpMs < 300) {
-                        final boolean moved = getProgress() != resetProgress;
-                        setProgress(resetProgress);
-                        haptic(true);
-                        if (moved && onReset != null) onReset.run();
-                        lastUpMs = 0;
-                        return true;
-                    }
-                    if (dragging && onDragEnd != null) onDragEnd.accept(this);
-                    touching = true;
-                    tracking = true;
-                    dragging = false;
-                    movedWhileDown = false;
-                    focused = false;
-                    posAtDown = target;
-                    lastMoveAt = now;
-                    setPressed(true);
-                    // **Not yet.** Claiming the gesture on DOWN would swallow a
-                    // vertical scroll that merely started on the bar, and every
-                    // row of this panel sits inside a scroll. The claim happens
-                    // in MOVE, once the direction is known.
-                    handler.removeCallbacks(reveal);
-                    handler.postDelayed(reveal, kHoldMs);
-                    startAnim();
-                    return true;
-                }
-                case android.view.MotionEvent.ACTION_MOVE: {
-                    if (!tracking) return false;
-                    if (!dragging) {
-                        final float adx = Math.abs(ev.getX() - downX);
-                        final float ady = Math.abs(ev.getY() - downY);
-                        // **A vertical flick must never move a value.** This used
-                        // to give way only when `ady > adx`, i.e. the drag started
-                        // on the first frame where the sideways travel beat the
-                        // downward one by a single pixel. Scrolling the panel with
-                        // 6-8 dp of sideways noise therefore stepped the dial, and
-                        // the pitch is 12 dp a step, so that noise *is* a step:
-                        // "往下划时很容易就动到某一项调节". Two conditions now --
-                        // enough sideways travel to mean it, and clearly more
-                        // sideways than vertical.
-                        if (adx < 8f * d || adx < ady * 1.5f) return true;
-                        dragging = true;
-                        if (onDragStart != null) onDragStart.accept(this);
-                        // **Re-anchor.** The travel that qualified the gesture
-                        // must not also move the value, or the dial jumps a step
-                        // the instant it decides the finger meant it.
-                        downX = ev.getX();
-                        posAtDown = target;
-                        if (getParent() != null) {
-                            getParent().requestDisallowInterceptTouchEvent(true);
-                        }
-                        if (listener != null) listener.onStartTrackingTouch(this);
-                    }
-                    movedWhileDown = true;
-                    // **两种手感，一个值。** 尺子是相对的（刻度在固定指针下滑，
-                    // 值是手指移动的增量）；轨道是绝对的（拇指走到手指下面）。
-                    final float want = style == STYLE_TRACK
-                            ? (ev.getX() - trackX0()) / (trackX1() - trackX0()) * kSteps
-                            : posAtDown - (ev.getX() - downX) / pitch();
-                    final int notch = Math.max(0, Math.min(kSteps, Math.round(want)));
-                    if (notch != target) {
-                        target = notch;
-                        final long now = android.os.SystemClock.uptimeMillis();
-                        final long dt = Math.max(1, now - lastMoveAt);
-                        lastMoveAt = now;
-                        selfDriven = true;
-                        setProgress(Math.round(notch * getMax() / (float) kSteps));
-                        selfDriven = false;
-                        popVel = 1.8f;
-                        final int dent = notch / kClickEvery;
-                        if (dent != lastMajor) {
-                            lastMajor = dent;
-                            haptic(false);
-                            if (ticker != null) ticker.play(focused ? Ticker.FINE : Ticker.LINE);
-                        }
-                    }
-                    startAnim();
-                    return true;
-                }
-                case android.view.MotionEvent.ACTION_UP:
-                case android.view.MotionEvent.ACTION_CANCEL: {
-                    if (!tracking) return false;
-                    handler.removeCallbacks(reveal);
-                    tracking = false;
-                    touching = false;
-                    setPressed(false);
-                    lastUpMs = android.os.SystemClock.uptimeMillis();
-                    if (dragging) {
-                        dragging = false;
-                        if (onDragEnd != null) onDragEnd.accept(this);
-                        if (listener != null) listener.onStopTrackingTouch(this);
-                    }
-                    // Their release: throw 150 ms of velocity, then spring.
-                    // 轨道是绝对定位的，松手再往前抛会把值甩过手指停下的地方。
-                    if (style == STYLE_TRACK) vel = 0f;
-                    final float projected = target + vel * PROJECT_MS;
-                    final int landed = Math.max(0, Math.min(kSteps, Math.round(projected)));
-                    if (landed != target) {
-                        target = landed;
-                        selfDriven = true;
-                        setProgress(Math.round(landed * getMax() / (float) kSteps));
-                        selfDriven = false;
-                    }
-                    if (movedWhileDown && ticker != null) ticker.play(Ticker.CLOSE);
-                    focused = false;
-                    // **Nothing may differ between a dial that was dragged and
-                    // one that was not.** A focused view draws the theme's focus
-                    // highlight -- an accent-coloured box around the row -- and
-                    // that is what stayed behind.
-                    if (isFocused()) clearFocus();
-                    setSelected(false);
-                    startAnim();
-                    return true;
-                }
-                default:
-                    return true;
-            }
-        }
-
-        /** One tick of the motor: the system's own click, which is the only
-         *  effect tuned for a linear actuator. Length is what made a hand-rolled
-         *  pulse feel loose. */
-        private void haptic(boolean strong) {
-            if (!LrTheme.hapticsEnabled) return;
-            final long now = android.os.SystemClock.uptimeMillis();
-            if (now - lastHapticAt < (strong ? 90 : 65)) return;
-            lastHapticAt = now;
-            try {
-                if (vibrator != null && vibrator.hasVibrator()) {
-                    if (android.os.Build.VERSION.SDK_INT >= 29) {
-                        vibrator.vibrate(android.os.VibrationEffect.createPredefined(
-                                strong ? android.os.VibrationEffect.EFFECT_HEAVY_CLICK
-                                       : android.os.VibrationEffect.EFFECT_CLICK));
-                    } else if (android.os.Build.VERSION.SDK_INT >= 26) {
-                        vibrator.vibrate(android.os.VibrationEffect.createOneShot(
-                                strong ? 9 : 5, strong ? 200 : 150));
-                    } else {
-                        vibrator.vibrate(strong ? 9 : 5);
-                    }
-                    return;
-                }
-            } catch (Throwable ignored) { }
-            try {
-                performHapticFeedback(strong
-                        ? android.view.HapticFeedbackConstants.LONG_PRESS
-                        : android.view.HapticFeedbackConstants.CLOCK_TICK);
-            } catch (Throwable ignored) { }
-        }
-
-        /**
-         * **A page can be rebuilt under the finger.** `showPrintGroup` and
-         * friends empty the body, and a view removed mid-gesture stops
-         * receiving events -- no ACTION_UP, no ACTION_CANCEL, so `onDragEnd`
-         * never ran and the panel stayed canvas-blue for good.
-         */
-        @Override protected void onDetachedFromWindow() {
-            if (dragging) {
-                dragging = false;
-                if (onDragEnd != null) onDragEnd.accept(this);
-            }
-            super.onDetachedFromWindow();
-        }
-
-        // --- drawing ----------------------------------------------------------
-
-        @Override protected void onDraw(android.graphics.Canvas c) {
-            final int w = getWidth(), h = getHeight();
-            if (w <= 0 || h <= 0 || getMax() <= 0) return;
-            if (style == STYLE_TRACK) { drawTrack(c, w, h); return; }
-            // **L3, not a 60 % grey.** The ruler is read at a glance to find
-            // where the pointer sits; at #6B6B66 + 72 % alpha its far half was
-            // a smudge. L3 at 82 % is legible and still clearly second tier.
-            final int dim = light ? 0xCCFFFFFF : UI_FAINT;
-            final int hotInk = light ? 0xFFFFFFFF : UI_BLUE;
-            final float pitch = pitch();
-            final float cx = pointerX();
-            final float unit = kUnitDp * d;
-            final float midY = h * 0.5f;
-
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            paint.setShader(null);
-            paint.setAlpha(0xFF);
-
-            final int first = Math.max(0, (int) Math.floor(pos - cx / pitch) - 1);
-            final int last = Math.min(kSteps, (int) Math.ceil(pos + cx / pitch) + 1);
-            final boolean intro = introT >= 0f;
-            final float half = Math.max(1f, w * 0.5f);
-
-            // **The burst is every notch lighting up, not one wash across the
-            // bar.** Each notch carries its own halo, sized to itself and as
-            // bright as it is hot, so the light falls off notch by notch to the
-            // left and right -- which is what a bar of small lamps looks like.
-            // It is also cheaper: one shader, moved by the canvas.
-            if (glowA > 0.004f) {
-                if (haloShader == null || Math.abs(haloR - 24f * d) > 0.5f) {
-                    haloR = 24f * d;
-                    final int ink = (light ? 0xFFFFFF : UI_BLUE) & 0x00FFFFFF;
-                    haloShader = new android.graphics.RadialGradient(0f, 0f, haloR,
-                            new int[]{0x9A000000 | ink, 0x44000000 | ink, 0x00000000 | ink},
-                            new float[]{0f, 0.5f, 1f},
-                            android.graphics.Shader.TileMode.CLAMP);
-                }
-                paint.setStyle(android.graphics.Paint.Style.FILL);
-                paint.setShader(haloShader);
-                for (int i = first; i <= last; ++i) {
-                    final float x = cx + (i - pos) * pitch;
-                    if (x < -pitch || x > w + pitch) continue;
-                    final float n = Math.abs(x - cx) / unit;
-                    final float f = (float) Math.pow(Math.max(0f, 1f - Math.min(1f, n)), 1.5);
-                    final float g = (float) Math.exp(-(n / 2.2f) * (n / 2.2f));
-                    final float hot0 = Math.min(1f, 0.60f * f + 0.60f * g);
-                    final float a = glowA * (0.10f + 0.90f * hot0);
-                    if (a < 0.03f) continue;            // the tail is not worth a draw
-                    final float m0 = Math.max(i % kMajor == 0 ? 1f : 0f, f);
-                    final float th = Math.min(((6f + 3f * m0) + 1.5f + 4.5f * g + 10f * f) * d,
-                            h - 2f * d);
-                    final float sc = Math.max(0.35f, th * 0.62f) / haloR;
-                    c.save();
-                    c.translate(x, midY);
-                    c.scale(sc, sc);
-                    paint.setAlpha(Math.round(255f * a));
-                    c.drawCircle(0f, 0f, haloR, paint);
-                    c.restore();
-                }
-                paint.setShader(null);
-                paint.setAlpha(0xFF);
-            }
-            for (int i = first; i <= last; ++i) {
-                final float x = cx + (i - pos) * pitch;
-                if (x < -pitch || x > w + pitch) continue;
-                // **The entrance runs from the edges to the pointer.** A notch's
-                // rank is its distance from the centre over half the bar, so the
-                // outermost pair arrives first and the pair under the pointer
-                // arrives last -- both sides at once, which is what makes it
-                // read as two hands closing rather than a wipe.
-                float pop = 0f;
-                if (intro) {
-                    final float rank = Math.min(1f, Math.abs(x - cx) / half);
-                    final float tOn = 1f - rank;
-                    if (introT < tOn) continue;
-                    pop = Math.max(0f, 1f - (introT - tOn) / kHot);
-                }
-                final float n = Math.abs(x - cx) / unit;       // in 14 dp notches
-                final float f = (float) Math.pow(Math.max(0f, 1f - Math.min(1f, n)), 1.5);
-                final float g = (float) Math.exp(-(n / 2.2f) * (n / 2.2f));
-                final boolean major = i % kMajor == 0;
-                // **The notch under the pointer is the accent whatever its
-                // index.** Major-ness used to be decided by `i % 4`, so a value
-                // that happened to land on a multiple of four drew a full-height
-                // tick at 100 % while every other value drew a minor one at
-                // 72 % -- which is exactly "0 is brighter than everything else".
-                final float m = Math.max(major ? 1f : 0f, f);
-                // A notch that has only just landed is taller, wider and
-                // bluer; `pop` falls to zero inside `kHot`, so the beat is
-                // visible without anything being left lit afterwards.
-                // **Never past the bar.** A notch taller than the view is cut
-                // flat at the top and bottom, and a flat-topped notch is a
-                // rectangle -- which is exactly what the one under the pointer
-                // turned into while it was landing: 25 dp of tick in a 32 dp
-                // bar, multiplied by 1.95, clipped to a slab.
-                // **The band the notches live in, and the band the digits do.**
-                // The notch used to be centred on the bar and grew to `h - 2d`,
-                // so the tallest one reached 31 dp -- straight through the
-                // digits at 20.5-30 dp. 3 dp to 17 dp, then 3.5 dp of air, then
-                // the number: two rows, never one.
-                final float tickH = Math.min(
-                        ((6f + 3f * m) + 1.5f + 4.5f * g + 10f * f) * d
-                                * (1f + 0.50f * pop),
-                        14f * d);
-                final float tickW = ((0.9f + 0.5f * m) + 1.2f * f) * d
-                        * (1f + 0.28f * pop);
-                final float lit = Math.max(
-                        (0.82f + 0.18f * m) * Math.min(1f, 0.20f + 0.50f * f + 0.30f * g),
-                        0.30f + 0.70f * pop);
-                final float hot = Math.max(Math.min(1f, 0.60f * f + 0.60f * g), pop);
-                paint.setColor(blend(dim, hotInk, hot));
-                paint.setAlpha(Math.round(lit * 255f));
-                rect.set(x - tickW, 3f * d, x + tickW, 3f * d + tickH);
-                c.drawRoundRect(rect, tickW, tickW, paint);
-            }
-            paint.setAlpha(0xFF);
-
-            if (!focused || format == null) return;
-            // **The app's own face, and 11 sp.** This was `sans-serif-condensed`
-            // at 8.5 -- the one thing on the page set in a typeface the app does
-            // not otherwise use, at a size below the legibility floor.
-            paint.setTypeface(tfBody == null ? android.graphics.Typeface.DEFAULT : tfBody);
-            paint.setFontFeatureSettings("tnum");
-            paint.setTextAlign(android.graphics.Paint.Align.CENTER);
-            paint.setTextSize(8.5f * d);
-            final float baseline = h - 2f * d;
-            float lastRight = -1e9f;
-            for (int i = first; i <= last; i += kMajor) {
-                final float x = cx + (i - pos) * pitch;
-                if (Math.abs(x - cx) > unit * 3.4f) continue;
-                final String text = format.apply(Math.round(i * getMax() / (float) kSteps));
-                if (text == null || text.isEmpty()) continue;
-                final float tw = paint.measureText(text);
-                if (x - tw * 0.5f < lastRight + 2.5f * d) continue;
-                paint.setColor(light ? 0xFFFFFFFF
-                        : (Math.abs(x - cx) < pitch * kMajor * 0.5f ? UI_MUTED : UI_FAINT));
-                c.drawText(text, x, baseline, paint);
-                lastRight = x + tw * 0.5f;
-            }
-        }
-
-        /**
-         * 轨道样式 —— 照着 coss 的 `p-slider-5`「Slider with ticks」。
-         *
-         * <p>3 dp 的轨：没走过的一段是 `UI_LINE`，走过的一段是主题色。下面 9 个
-         * 刻度，**偶数位是长的那种、带数字**，奇数位只有一半高 —— 参考里那两份
-         * 高度差就是「尺度」和「装饰」的区别。放不下的数字直接跳过，窄行上宁可
-         * 少一个也不要互相压。
-         *
-         * <p>拇指是一颗实心圆点、外面一圈纸色的缝（在蓝的轨道上才看得出它是
-         * 一个可以抓的东西）；按住时大 12%。
-         */
-        private void drawTrack(android.graphics.Canvas c, int w, int h) {
-            final float x0 = trackX0(), x1 = trackX1();
-            final float trackY = h * 0.5f;
-            final float half = 1.25f * d;
-            final int max = Math.max(1, getMax());
-            final float frac = Math.max(0f, Math.min(1f, pos / (float) kSteps));
-            final float thumbX = x0 + (x1 - x0) * frac;
-
-            paint.setShader(null);
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            paint.setAlpha(0xFF);
-
-            // Base track
-            paint.setColor(light ? 0x55FFFFFF : LrTheme.TRACK);
-            rect.set(x0, trackY - half, x1, trackY + half);
-            c.drawRoundRect(rect, half, half, paint);
-
-            // Bipolar / origin-aware active fill
-            final boolean hasOrigin = resetProgress > 0 && resetProgress < max;
-            final float originFrac = hasOrigin ? (resetProgress / (float) max) : 0f;
-            final float originX = x0 + (x1 - x0) * originFrac;
-            final float fillStart = hasOrigin ? Math.min(originX, thumbX) : x0;
-            final float fillEnd = hasOrigin ? Math.max(originX, thumbX) : thumbX;
-
-            if (fillEnd > fillStart + 0.5f) {
-                paint.setColor(light ? 0xFFFFFFFF : LrTheme.ACCENT);
-                rect.set(fillStart, trackY - half, fillEnd, trackY + half);
-                c.drawRoundRect(rect, half, half, paint);
-            }
-
-            // Subtle origin detent tick for bipolar controls
-            if (hasOrigin) {
-                paint.setColor(light ? 0xAAFFFFFF : LrTheme.TEXT_TERTIARY);
-                rect.set(originX - 1f * d, trackY - 3.5f * d, originX + 1f * d, trackY + 3.5f * d);
-                c.drawRoundRect(rect, 1f * d, 1f * d, paint);
-            }
-
-            // Soft accent halo while dragging
-            if (touching) {
-                paint.setColor(light ? 0x38FFFFFF : LrTheme.ACCENT_DIM);
-                c.drawCircle(thumbX, trackY, 13f * d, paint);
-            }
-
-            // Crisp LR circular thumb
-            final float r = (touching ? 8.5f : 7.0f) * d;
-            paint.setColor(0x55000000);
-            c.drawCircle(thumbX, trackY, r + 1.2f * d, paint);
-            paint.setColor(0xFFF5F5F7);
-            c.drawCircle(thumbX, trackY, r, paint);
-
-            final boolean offDefault = resetProgress >= 0 && Math.abs(target - Math.round(resetProgress * kSteps / (float) max)) > 0;
-            if (touching || offDefault) {
-                paint.setColor(LrTheme.ACCENT);
-                c.drawCircle(thumbX, trackY, 2.2f * d, paint);
-            }
-        }
-
-        private static int blend(int from, int to, float t) {
-            final float k = Math.max(0f, Math.min(1f, t));
-            final int r = Math.round(((from >> 16) & 0xFF)
-                    + (((to >> 16) & 0xFF) - ((from >> 16) & 0xFF)) * k);
-            final int g = Math.round(((from >> 8) & 0xFF)
-                    + (((to >> 8) & 0xFF) - ((from >> 8) & 0xFF)) * k);
-            final int b = Math.round((from & 0xFF) + ((to & 0xFF) - (from & 0xFF)) * k);
-            return 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    }
 
     private static final class Look {
         String filmStock;
@@ -2950,9 +2076,52 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static boolean isLookModified(Look l) {
+        if (l == null) return false;
+        if (l.filmStock != null && !l.filmStock.isEmpty()) return true;
+        if (Math.abs(l.cameraEv) > 1e-3f || Math.abs(l.viewExposure) > 1e-3f
+                || Math.abs(l.viewContrast) > 1e-2f || Math.abs(l.viewHighlights) > 1e-2f
+                || Math.abs(l.viewShadows) > 1e-2f || Math.abs(l.viewWhite) > 1e-2f
+                || Math.abs(l.viewBlack) > 1e-2f || Math.abs(l.viewBrightness) > 1e-2f
+                || Math.abs(l.viewTemperature) > 1e-2f || Math.abs(l.viewTint) > 1e-2f
+                || Math.abs(l.viewVibrance) > 1e-2f || Math.abs(l.viewSaturation) > 1e-2f
+                || Math.abs(l.viewVignette) > 1e-2f || Math.abs(l.viewSharpen) > 1e-2f
+                || Math.abs(l.viewTexture) > 1e-2f) {
+            return true;
+        }
+        if (l.wbPreset != 0 || (l.wbMul != null && l.wbMul.length == 4)) return true;
+        if (l.spotOn || l.overscanOn || l.dateOn) return true;
+        if (l.pfKind != null && !"none".equals(l.pfKind) && !l.pfKind.isEmpty()) return true;
+        if (l.frameTemplate != null && !l.frameTemplate.isEmpty()) return true;
+        if (l.geometryTurns != 0 || Math.abs(l.geometryRotation) > 0.02f
+                || l.geometryFlipH || l.geometryFlipV
+                || l.geometryCropW < 0.999f || l.geometryCropH < 0.999f) {
+            return true;
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (Math.abs(l.cbSat[i]) > 1e-3f || Math.abs(l.cbLum[i]) > 1e-3f) return true;
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (Math.abs(l.hslHue[i]) > 1e-2f || Math.abs(l.hslSat[i]) > 1e-2f
+                    || Math.abs(l.hslLum[i]) > 1e-2f) {
+                return true;
+            }
+        }
+        for (int ch = 0; ch < 5; ++ch) {
+            final float[] cv = l.curves[ch];
+            if (cv == null || cv.length == 0) continue;
+            if (cv.length != 4) return true;
+            if (Math.abs(cv[0]) > 1e-4f || Math.abs(cv[1]) > 1e-4f
+                    || Math.abs(cv[2] - 1f) > 1e-4f || Math.abs(cv[3] - 1f) > 1e-4f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean hasFrameEdited(Frame f) {
         if (f == null) return false;
-        return f.edited || (f.look != null && f.look.filmStock != null && !f.look.filmStock.isEmpty());
+        return f.edited || isLookModified(f.look);
     }
 
     private void refreshLrLibrary() {
@@ -3046,8 +2215,15 @@ public class MainActivity extends Activity {
         saveLookIntoFrames();
         if (currentFrame >= 0 && currentFrame < frames.size()) {
             final Frame cur = frames.get(currentFrame);
-            final Bitmap snap = (lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled())
+            Bitmap snap = (lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled())
                     ? lastRenderedBitmap : beforeBitmap;
+            if (opticsDraftShowing && (opticsDirty || lastRenderedBitmap == null)
+                    && compare != null && compare.afterBitmap() != null
+                    && !compare.afterBitmap().isRecycled()) {
+                try {
+                    snap = compare.afterBitmap().copy(Bitmap.Config.ARGB_8888, false);
+                } catch (Throwable ignored) { }
+            }
             if (snap != null) persistLibThumb(cur, snap);
         }
         saveSessionState();
@@ -3180,6 +2356,10 @@ public class MainActivity extends Activity {
     }
 
     private void saveSessionState() {
+        saveSessionState(false);
+    }
+
+    private void saveSessionState(boolean sync) {
         try {
             final org.json.JSONArray arr = new org.json.JSONArray();
             for (Frame f : frames) {
@@ -3202,11 +2382,58 @@ public class MainActivity extends Activity {
             root.put("frames", arr);
             root.put("current", currentFrame);
             root.put("collapsed", shelfCollapsed);
-            getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit()
-                    .putString(KEY_SESSION, root.toString()).apply();
+            final android.content.SharedPreferences.Editor ed =
+                    getSharedPreferences(PREFS_SESSION, MODE_PRIVATE).edit()
+                            .putString(KEY_SESSION, root.toString());
+            if (sync) ed.commit(); else ed.apply();
         } catch (Throwable t) {
             try { DebugSink.text("session", "save failed: " + t); } catch (Throwable ignored) { }
         }
+    }
+
+    private boolean tryHealFrameUri(Frame f) {
+        if (f == null) return false;
+        if (canReadUri(f.uri)) return true;
+        final java.io.File dir = new java.io.File(getFilesDir(), "import");
+        if (!dir.isDirectory()) return false;
+        String baseName = f.name;
+        if ((baseName == null || baseName.isEmpty()) && f.uri != null) {
+            final String path = f.uri.getPath();
+            if (path != null) {
+                final int cut = path.lastIndexOf('/');
+                baseName = cut >= 0 ? path.substring(cut + 1) : path;
+            }
+        }
+        if (baseName == null || baseName.isEmpty()) return false;
+        if (f.uri != null) {
+            final java.io.File hashed = new java.io.File(dir,
+                    String.format(java.util.Locale.US, "%08x_%s", f.uri.toString().hashCode(), baseName));
+            if (hashed.isFile() && hashed.length() > 0L && hashed.canRead()) {
+                f.uri = Uri.fromFile(hashed);
+                return true;
+            }
+        }
+        final java.io.File exact = new java.io.File(dir, baseName);
+        if (exact.isFile() && exact.length() > 0L && exact.canRead()) {
+            f.uri = Uri.fromFile(exact);
+            return true;
+        }
+        final java.io.File[] list = dir.listFiles();
+        if (list == null) return false;
+        java.io.File best = null;
+        final String suffix = "_" + baseName;
+        for (java.io.File cand : list) {
+            if (cand == null || !cand.isFile() || cand.length() <= 0L || !cand.canRead()) continue;
+            final String n = cand.getName();
+            if (n.equals(baseName) || n.endsWith(suffix)) {
+                if (best == null || cand.lastModified() > best.lastModified()) best = cand;
+            }
+        }
+        if (best != null) {
+            f.uri = Uri.fromFile(best);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -3242,7 +2469,7 @@ public class MainActivity extends Activity {
                 frame.original = o.optBoolean("orig", false);
                 frame.importedAt = o.optLong("at", System.currentTimeMillis());
                 frame.edited = o.optBoolean("ed", false)
-                        || (frame.look != null && frame.look.filmStock != null);
+                        || isLookModified(frame.look);
                 // **The clip, if it is still there.** The file lives in
                 // `filesDir`, which survives the process but not "clear data";
                 // a missing one just means this frame exports as a still.
@@ -3257,17 +2484,25 @@ public class MainActivity extends Activity {
             }
             if (frames.isEmpty()) return false;
             final int saved = root.optInt("current", -1);
-            final String savedUri = (saved >= 0 && saved < frames.size())
-                    ? frames.get(saved).uri.toString() : "";
+            final Frame savedTarget = (saved >= 0 && saved < frames.size())
+                    ? frames.get(saved) : null;
             // **A frame whose grant expired can never be opened again.** Left in
             // the strip it re-ran `loadImage`, hit the same dialog, and kept the
             // dead chip for the next launch; dropped here it costs one toast and
             // the start is clean from then on.
             int dropped = 0;
+            boolean healedAny = false;
             for (int i = frames.size() - 1; i >= 0; --i) {
-                if (!canReadUri(frames.get(i).uri)) {
-                    frames.remove(i);
-                    ++dropped;
+                final Frame f = frames.get(i);
+                final Uri beforeUri = f.uri;
+                if (!canReadUri(beforeUri)) {
+                    if (tryHealFrameUri(f)) {
+                        healedAny = true;
+                        if (f.thumb == null) f.thumb = readThumb(f.uri);
+                    } else {
+                        frames.remove(i);
+                        ++dropped;
+                    }
                 }
             }
             if (dropped > 0) {
@@ -3276,12 +2511,19 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) { }
                 showInAppToast(dropped + " 张照片的读取权限已失效，已从照片栏移除");
             }
-            if (frames.isEmpty()) return false;
+            if (frames.isEmpty()) {
+                editorFrameLoaded = false;
+                currentFrame = -1;
+                saveSessionState();
+                return false;
+            }
             // The saved index was an index into the old list. The frame itself
-            // is what has to come back, so it is looked up again by URI.
+            // is what has to come back, so it is looked up again by reference.
             int pick = -1;
-            for (int i = 0; i < frames.size(); ++i) {
-                if (frames.get(i).uri.toString().equals(savedUri)) { pick = i; break; }
+            if (savedTarget != null) {
+                for (int i = 0; i < frames.size(); ++i) {
+                    if (frames.get(i) == savedTarget) { pick = i; break; }
+                }
             }
             currentFrame = pick >= 0 ? pick : frames.size() - 1;
             shelfCollapsed = root.optBoolean("collapsed", false);
@@ -3299,10 +2541,18 @@ public class MainActivity extends Activity {
             // every return from another app re-asked "this is 50 MP, shrink it?"
             importBudgetAccepted = true;
             suppressBudgetDialog = true;
-            refreshLrLibrary();
             if (libraryOpen) {
+                // Library home does not load any frame into the editor yet. Keep
+                // `currentFrame = -1` and `editorFrameLoaded = false` so nothing
+                // can overwrite saved Looks before a photo is actually opened.
+                editorFrameLoaded = false;
+                currentFrame = -1;
+                rebuildFrameChips();
+                refreshLrLibrary();
+                if (healedAny || dropped > 0) saveSessionState();
                 return true;
             }
+            refreshLrLibrary();
             // **Nothing is decoded while the app is on the desk.** The frame is
             // opened when 去冲印 is pressed -- which also means a cold start no
             // longer spends two seconds developing a photograph nobody asked to
@@ -3421,8 +2671,12 @@ public class MainActivity extends Activity {
     /** The row's own bar, so the release path can tell the mix from a render. */
     private SeekBar strengthBar;
     private int[] strengthDev, strengthSrc;
+    private int[] strengthScratch;
     private int strengthW, strengthH;
     private String strengthKey = "";
+    private final java.util.concurrent.atomic.AtomicInteger strengthCommitGen =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private final Object strengthMixLock = new Object();
     /** The LIVE pill on the canvas: the frame has a clip, and it is the play control. */
     private TextView liveBadge;
     /** The same pill for the HDR screen preview: it changes what the canvas
@@ -3591,6 +2845,17 @@ public class MainActivity extends Activity {
     private float viewBlack = 0f, viewWhite = 0f, viewVignette = 0f;
     /** The camera's own exposure offset, in stops: applied by the engine. */
     private float cameraEv = 0f;
+    /** True once the editor's live state corresponds to `frames.get(currentFrame)`. */
+    private boolean editorFrameLoaded = false;
+    private volatile boolean frameLoading = false;
+    private final LrOpticsPreview opticsPreview = new LrOpticsPreview();
+    private boolean opticsSourceMode = true;
+    private boolean opticsDirty = false;
+    private boolean opticsWbDirty = false;
+    private boolean opticsDraftShowing = false;
+    private int wbDecodedPreset = 0;
+    private float wbDecodedKelvin = 5500f;
+    private float wbDecodedTint = 0f;
     /**
      * The exposure the engine's meter actually applied.
      *
@@ -3736,7 +3001,13 @@ public class MainActivity extends Activity {
      * <p>It was 240/300 for a while, which is a third of a phone: 冲印 then
      * ended 38 dp *below* the line and 「高太多了」 was right.
      */
-    private static final int PANEL_CAP_DP = 230;
+    private static final int PANEL_CAP_DP = 248;
+    private static final int FILM_PANEL_CAP_DP = 318;
+
+    private int filmPanelCapPx() {
+        final int screenH = getResources().getDisplayMetrics().heightPixels;
+        return Math.max(dp(240), Math.min(dp(FILM_PANEL_CAP_DP), Math.round(screenH * 0.44f)));
+    }
     /** 反馈群：the one place a user can reach a human. Shown once per build. */
     private static final String QQ_GROUP = "1134320449";
     // **A hidden pixel ceiling, for one purpose: letting a tester name a size
@@ -3776,8 +3047,8 @@ public class MainActivity extends Activity {
      */
     private static final String[] BRAND_IDS = {"all", "color", "mono", "reversal", "cine",
             "kodak", "fujifilm", "ilford", "cinestill", "other"};
-    private static final String[] BRAND_NAMES = {"全部", "彩色", "黑白", "反转", "电影",
-            "KODAK", "FUJIFILM", "ILFORD", "CINESTILL", "其他"};
+    private static final String[] BRAND_NAMES = {"全部", "色彩", "黑白", "反转", "电影",
+            "Kodak", "Fujifilm", "Ilford", "CineStill", "其他厂牌"};
 
     /** A tab whose name is Chinese (the type tabs and `all`). */
     private static boolean cjkTab(String id) {
@@ -3974,6 +3245,7 @@ public class MainActivity extends Activity {
             tfBody = Typeface.create("sans-serif", Typeface.NORMAL);
             tfMedium = tfDisplay;
         }
+        DialBar.bodyTypeface = tfBody;
         // **A variable face is not worth a launch that never finishes.**
         //
         // `Typeface.Builder(...).setFontVariationSettings(...)` builds the 600
@@ -4566,7 +3838,7 @@ public class MainActivity extends Activity {
         // `viewScrolls`, `fotuBody`) are sized by their own page.
         final int cap = capPx > 0 ? capPx
                 : (panel.getParent() == panelHolder && (panels[5] == null || panel != panels[5])
-                        ? dp(PANEL_CAP_DP) : 0);
+                        ? (panels[0] != null && panel == panels[0] ? filmPanelCapPx() : dp(PANEL_CAP_DP)) : 0);
         if (cap > 0 && to > cap) to = cap;
         cancelHeight(panel);
         // Every component animates itself, and stays visible while it does.
@@ -5239,7 +4511,7 @@ public class MainActivity extends Activity {
         if (arrivalAnimCache == null)
             arrivalAnimCache = getSharedPreferences("ui", MODE_PRIVATE)
                     .getBoolean("arrival_anim", true);
-        arrivalAnimOn = arrivalAnimCache;
+        DialBar.arrivalAnimOn = arrivalAnimCache;
         return arrivalAnimCache;
     }
 
@@ -14201,7 +13473,7 @@ public class MainActivity extends Activity {
         lightSystemBars();
 
         final android.widget.FrameLayout root = new android.widget.FrameLayout(this);
-        root.setBackgroundColor(UI_PAPER);
+        root.setBackgroundColor(UI_STAGE);
         applySystemInsets(root);
         setContentView(root);
         fixTypefaces(root);
@@ -14214,7 +13486,7 @@ public class MainActivity extends Activity {
         app.setOrientation(LinearLayout.VERTICAL);
         leftColumn = new LinearLayout(this);
         leftColumn.setOrientation(LinearLayout.VERTICAL);
-        app.setBackgroundColor(UI_PAPER);
+        app.setBackgroundColor(UI_STAGE);
         app.setVisibility(libraryOpen ? View.GONE : View.VISIBLE);
         root.addView(app, new android.widget.FrameLayout.LayoutParams(-1, -1));
 
@@ -14369,26 +13641,34 @@ public class MainActivity extends Activity {
             spotY = ny;
             refreshLocalPanel();
             if (finished) {
-                if (uiReady && session != null) {
-                    showingOriginal = false;
-                    setOriginalVisual(false);
-                    renderImage();
+                if (uiReady && (session != null || beforeBitmap != null)) {
+                    commitViewOrRender();
                 }
             } else {
-                requestLivePreview();
+                if (shouldUseOpticsDraft()) {
+                    opticsDirty = true;
+                    requestOpticsDraftPreview(true);
+                    refreshOpticsModeBar();
+                } else {
+                    requestLivePreview();
+                }
             }
         });
         localSpotOverlay.setOnSpotRadiusListener((nr, finished) -> {
             spotR = nr;
             refreshLocalPanel();
             if (finished) {
-                if (uiReady && session != null) {
-                    showingOriginal = false;
-                    setOriginalVisual(false);
-                    renderImage();
+                if (uiReady && (session != null || beforeBitmap != null)) {
+                    commitViewOrRender();
                 }
             } else {
-                requestLivePreview();
+                if (shouldUseOpticsDraft()) {
+                    opticsDirty = true;
+                    requestOpticsDraftPreview(true);
+                    refreshOpticsModeBar();
+                } else {
+                    requestLivePreview();
+                }
             }
         });
         localSpotOverlay.setVisibility(View.GONE);
@@ -14397,63 +13677,25 @@ public class MainActivity extends Activity {
         addCanvasChrome(stage);
         addPreviewFooter(stage);
 
-        // Ink on white in both themes, because the disc is white in both -- the
-        // dark palette's ink is a light grey, which would disappear into it.
-        comparePill = label("↔", 15, 0xFFFFFFFF, tfBody);
+        comparePill = label("看原图", 11f, LrTheme.TEXT_PRIMARY, tfHan);
+        comparePill.setSingleLine(true);
+        comparePill.setIncludeFontPadding(false);
         comparePill.setGravity(android.view.Gravity.CENTER);
+        comparePill.setPadding(dp(12), 0, dp(12), 0);
+        comparePill.setMinWidth(dp(64));
         comparePill.setBackground(comparePillBg(false));
         comparePill.setVisibility(View.GONE);
         comparePill.setOnClickListener(v -> {
-            if (compare == null) return;
-            final boolean on = !compare.isSplitMode();
-            compare.setSplitMode(on);
-            comparePill.setTextColor(0xFFFFFFFF);
-            comparePill.setBackground(comparePillBg(on));
+            if (composeFocus) return;
+            LrTheme.tick(v);
+            toggleOriginal();
         });
-        // **Hold it to see the original, tap it to arm the divider.** Both are
-        // "compare", so both live on the same button -- and neither is a
-        // gesture on the picture, which is what used to fight the pinch.
-        comparePill.setOnTouchListener(new View.OnTouchListener() {
-            private boolean held = false;
-            private final Runnable arm = () -> {
-                held = true;
-                if (compare != null) compare.setHolding(true);
-            };
-            @Override public boolean onTouch(View v, android.view.MotionEvent event) {
-                // **A faded-out pill still eats the tap.** `setEnabled(false)`
-                // does not stop an OnTouchListener, and this listener never
-                // says no -- so while 构图 has the canvas, hand the gesture
-                // back to the frame underneath instead of swallowing it. The
-                // bottom-right crop corner sits exactly here.
-                if (composeFocus) {
-                    v.removeCallbacks(arm);
-                    if (compare != null) compare.setHolding(false);
-                    return false;
-                }
-                switch (event.getActionMasked()) {
-                    case android.view.MotionEvent.ACTION_DOWN:
-                        held = false;
-                        v.postDelayed(arm, 320);
-                        return true;
-                    case android.view.MotionEvent.ACTION_UP:
-                        v.removeCallbacks(arm);
-                        if (compare != null) compare.setHolding(false);
-                        if (!held) v.performClick();
-                        return true;
-                    case android.view.MotionEvent.ACTION_CANCEL:
-                        v.removeCallbacks(arm);
-                        if (compare != null) compare.setHolding(false);
-                        return true;
-                    default:
-                        return false;
-                }
-            }
-        });
+        LrAnim.attachPressFeedback(comparePill);
         final android.widget.FrameLayout.LayoutParams pillLp =
-                new android.widget.FrameLayout.LayoutParams(dp(40), dp(40),
+                new android.widget.FrameLayout.LayoutParams(-2, dp(32),
                         android.view.Gravity.BOTTOM | android.view.Gravity.END);
         pillLp.rightMargin = dp(12);
-        pillLp.bottomMargin = dp(30);
+        pillLp.bottomMargin = dp(28);
         stage.addView(comparePill, pillLp);
 
         // 收起后的照片叠现在住在照片栏自己里（见 `buildSourceBar`），
@@ -14496,13 +13738,13 @@ public class MainActivity extends Activity {
 
         controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
-        controls.setBackgroundColor(UI_PAPER);
+        controls.setBackground(null);
 
         drawerHandle = buildDrawerHandle();
 
         panelHolder = new LinearLayout(this);
         panelHolder.setOrientation(LinearLayout.VERTICAL);
-        panelHolder.setBackgroundColor(LrTheme.BG_SHEET);
+        panelHolder.setBackgroundColor(LrTheme.BG_SHEET_GLASS);
         panelHolder.setPadding(dp(16), 0, dp(16), 0);
 
         formatPanel = buildFormatPanel();
@@ -14622,6 +13864,9 @@ public class MainActivity extends Activity {
 
         if (land) {
             app.setOrientation(LinearLayout.HORIZONTAL);
+            app.setClipChildren(true);
+            leftColumn.setClipChildren(true);
+            canvasColumn.setClipChildren(true);
             if (leftColumn.getParent() instanceof android.view.ViewGroup) {
                 ((android.view.ViewGroup) leftColumn.getParent()).removeView(leftColumn);
             }
@@ -14649,7 +13894,10 @@ public class MainActivity extends Activity {
             }
 
             if (drawerHandle != null) drawerHandle.setVisibility(View.GONE);
+            controls.setBackgroundColor(LrTheme.BG_BAR);
             panelHolder.setBackgroundColor(LrTheme.BG_BAR);
+            if (lrSubBar != null) lrSubBar.setTranslucentMode(false);
+            if (lrBottomBar != null) lrBottomBar.setTranslucentMode(false);
             controls.addView(tabsRoot, new LinearLayout.LayoutParams(-1, dp(TAB_BAR_DP)));
             controls.addView(subBar, new LinearLayout.LayoutParams(-1, -2));
             controls.addView(panelScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
@@ -14657,13 +13905,21 @@ public class MainActivity extends Activity {
             app.addView(controls, new LinearLayout.LayoutParams(controlsWidthPx(), -1));
         } else {
             app.setOrientation(LinearLayout.VERTICAL);
+            app.setClipChildren(false);
+            leftColumn.setClipChildren(false);
+            canvasColumn.setClipChildren(false);
             app.addView(leftColumn, new LinearLayout.LayoutParams(-1, 0, 1f));
             if (filmPaperRow != null && panels.length > 0 && panels[0] instanceof android.view.ViewGroup) {
                 ((android.view.ViewGroup) panels[0]).addView(filmPaperRow,
                         new LinearLayout.LayoutParams(-1, dp(35)));
             }
-            panelHolder.setBackgroundColor(LrTheme.BG_SHEET);
+            controls.setBackground(null);
+            panelHolder.setBackgroundColor(LrTheme.BG_SHEET_GLASS);
+            if (lrSubBar != null) lrSubBar.setTranslucentMode(true);
+            if (lrBottomBar != null) lrBottomBar.setTranslucentMode(true);
             if (drawerHandle != null) {
+                drawerHandle.setBackground(LrTheme.topRoundedGlassSheet(
+                        LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
                 drawerHandle.setVisibility(panelCollapsed ? View.GONE : View.VISIBLE);
                 controls.addView(drawerHandle, new LinearLayout.LayoutParams(-1, dp(18)));
             }
@@ -14714,6 +13970,7 @@ public class MainActivity extends Activity {
         moveTabUnderline(activeTabIndex, false);
         refreshSubBar();
         applyEditorChrome();
+        applyHistogramLayout(false);
         app.requestLayout();
     }
 
@@ -14735,48 +13992,9 @@ public class MainActivity extends Activity {
      * 横条一次只能看见三张；网格一眼六张，而且顺着滚动方向排。
      */
     private void applyFilmShelfMode() {
-        if (filmShelfHost == null || filmCardStrip == null || filmScroll == null) return;
-        // **网格是竖屏的形状，开着的时候条子归它。** 转屏会先走
-        // `collapseShelfInstantly`，所以走到这里还是展开态只可能是别人乱调。
-        if (shelfExpanded) return;
-        filmCols = landscapeMode ? 2 : 1;
-        final android.view.ViewParent p = filmCardStrip.getParent();
-        if (p instanceof android.view.ViewGroup) ((android.view.ViewGroup) p).removeView(filmCardStrip);
-        filmScroll.removeAllViews();
-        filmScroll.setAlpha(1f);
-        if (filmGridScroll != null) {
-            filmGridScroll.removeAllViews();
-            filmGridScroll.setAlpha(1f);
+        if (lrFilmBrowser != null) {
+            lrFilmBrowser.setLandscapeMode(landscapeMode);
         }
-        if (shelfCross != null) shelfCross.setVisibility(View.GONE);
-        filmGridRow = null;
-        if (filmCols > 1) {
-            filmCardStrip.setOrientation(LinearLayout.VERTICAL);
-            filmCardStrip.setGravity(android.view.Gravity.TOP);
-            filmCardStrip.setPadding(0, dp(4), 0, dp(8));
-            // 横屏：条子直接坐在容器里，容器按内容高。
-            filmShelfHost.removeView(filmCardStrip);
-            filmShelfHost.addView(filmCardStrip,
-                    new android.widget.FrameLayout.LayoutParams(-1, -2));
-            filmScroll.setVisibility(View.GONE);
-        } else {
-            filmCardStrip.setOrientation(LinearLayout.HORIZONTAL);
-            filmCardStrip.setGravity(android.view.Gravity.TOP);
-            filmCardStrip.setPadding(0, dp(9), 0, dp(8));
-            filmScroll.addView(filmCardStrip, new android.widget.FrameLayout.LayoutParams(-2, -1));
-            filmScroll.setVisibility(View.VISIBLE);
-            if (filmGridScroll != null) filmGridScroll.setVisibility(View.GONE);
-        }
-        if (filmShelfHost.getLayoutParams() instanceof LinearLayout.LayoutParams) {
-            final LinearLayout.LayoutParams sl =
-                    (LinearLayout.LayoutParams) filmShelfHost.getLayoutParams();
-            sl.height = filmCols > 1
-                    ? android.view.ViewGroup.LayoutParams.WRAP_CONTENT : dp(SHELF_BAR_DP);
-            filmShelfHost.setLayoutParams(sl);
-        }
-        rebuildFilmCards();
-        // 横屏没有网格可开：标题栏那颗箭头要收起来（竖屏再放出来）。
-        refreshShelfChevrons();
     }
 
     /** A Java-level crash never reaches `DebugSink`'s queue -- the process is
@@ -15612,17 +14830,28 @@ public class MainActivity extends Activity {
         stage.addView(top, new android.widget.FrameLayout.LayoutParams(-1, dp(56), android.view.Gravity.TOP));
 
         histogramOn = getSharedPreferences("ui", MODE_PRIVATE).getBoolean("histogram", true);
+        final boolean histCollapsed = getSharedPreferences("ui", MODE_PRIVATE)
+                .getBoolean("histogram_collapsed", false);
+        final int histCorner = getSharedPreferences("ui", MODE_PRIVATE)
+                .getInt("histogram_corner", HistogramView.CORNER_TOP_LEFT);
         rotateGridOn = getSharedPreferences("ui", MODE_PRIVATE).getBoolean("rotate_grid", true);
-        rawAutoBright = getSharedPreferences("ui", MODE_PRIVATE)
+        rawAutoBright = ENABLE_AUTO_EXPOSURE_UI && getSharedPreferences("ui", MODE_PRIVATE)
                 .getBoolean("raw_auto_bright", false);
         histogram = new HistogramView(this);
         histogram.setOnChanged(() -> { if (curveView != null) curveView.invalidate(); });
-        final android.widget.FrameLayout.LayoutParams hlp =
-                new android.widget.FrameLayout.LayoutParams(dp(148), dp(54),
-                        android.view.Gravity.TOP | android.view.Gravity.START);
-        hlp.leftMargin = dp(14);
-        hlp.topMargin = dp(58);
-        stage.addView(histogram, hlp);
+        histogram.setState(histCollapsed, histCorner);
+        histogram.setStateListener((col, cor) -> {
+            getSharedPreferences("ui", MODE_PRIVATE).edit()
+                    .putBoolean("histogram_collapsed", col)
+                    .putInt("histogram_corner", cor)
+                    .apply();
+            applyHistogramLayout(true);
+        });
+        stage.addView(histogram, new android.widget.FrameLayout.LayoutParams(
+                dp(histCollapsed ? HistogramView.COLLAPSED_W_DP : HistogramView.EXPANDED_W_DP),
+                dp(histCollapsed ? HistogramView.COLLAPSED_H_DP : HistogramView.EXPANDED_H_DP),
+                android.view.Gravity.TOP | android.view.Gravity.START));
+        applyHistogramLayout(false);
         histogram.setVisibility(histogramOn ? View.VISIBLE : View.GONE);
 
         liveBadge = label("\u5b9e\u51b5", 8.5f, LrTheme.TEXT_PRIMARY, tfHan);
@@ -15662,6 +14891,74 @@ public class MainActivity extends Activity {
         stage.addView(hdrBadge, hlp2);
         hdrBadge.setVisibility(android.view.View.GONE);
         if (lastRenderedBitmap != null) histogram.setBitmap(lastRenderedBitmap);
+    }
+
+    private void applyHistogramLayout(boolean animate) {
+        if (histogram == null) return;
+        final android.view.ViewGroup.LayoutParams raw = histogram.getLayoutParams();
+        if (!(raw instanceof android.widget.FrameLayout.LayoutParams)) return;
+        final android.widget.FrameLayout.LayoutParams lp =
+                (android.widget.FrameLayout.LayoutParams) raw;
+        final float oldX = histogram.getLeft() + histogram.getTranslationX();
+        final float oldY = histogram.getTop() + histogram.getTranslationY();
+        final boolean animateNow = animate && histogram.getWidth() > 0 && histogram.getHeight() > 0;
+
+        final boolean col = histogram.isCollapsed();
+        final int corner = histogram.getCorner();
+        final boolean right = (corner & 1) != 0;
+        final boolean bottom = (corner & 2) != 0;
+
+        lp.width = dp(col ? HistogramView.COLLAPSED_W_DP : HistogramView.EXPANDED_W_DP);
+        lp.height = dp(col ? HistogramView.COLLAPSED_H_DP : HistogramView.EXPANDED_H_DP);
+        lp.gravity = (bottom ? android.view.Gravity.BOTTOM : android.view.Gravity.TOP)
+                | (right ? android.view.Gravity.END : android.view.Gravity.START);
+        lp.leftMargin = right ? 0 : dp(12);
+        lp.rightMargin = right ? dp(12) : 0;
+
+        if (!bottom) {
+            int tm = dp(landscapeMode ? 54 : 60);
+            if (right) {
+                if (hdrBadge != null && hdrBadge.getVisibility() == View.VISIBLE) {
+                    tm = dp(114);
+                } else if (liveBadge != null && liveBadge.getVisibility() == View.VISIBLE) {
+                    tm = dp(88);
+                }
+            }
+            lp.topMargin = tm;
+            lp.bottomMargin = 0;
+        } else {
+            int bm = dp(28) + ((landscapeMode && !frames.isEmpty() && !shelfCollapsed)
+                    ? dp(SHELF_H_DP) : 0);
+            if (right && comparePill != null && comparePill.getVisibility() == View.VISIBLE) {
+                bm += dp(38);
+            }
+            lp.topMargin = 0;
+            lp.bottomMargin = bm;
+        }
+
+        histogram.setTranslationX(0f);
+        histogram.setTranslationY(0f);
+        histogram.setLayoutParams(lp);
+
+        if (animateNow) {
+            histogram.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v, int left, int top, int r, int b,
+                                                     int ol, int ot, int or, int ob) {
+                    v.removeOnLayoutChangeListener(this);
+                    final float dx = oldX - left;
+                    final float dy = oldY - top;
+                    v.animate().cancel();
+                    v.setTranslationX(dx);
+                    v.setTranslationY(dy);
+                    v.setScaleX(0.94f);
+                    v.setScaleY(0.94f);
+                    v.animate().translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
+                            .setDuration(180L)
+                            .setInterpolator(LrAnim.EASE_DECEL)
+                            .start();
+                }
+            });
+        }
     }
 
     /** File name and live state sit at the foot of the photograph. */
@@ -16235,6 +15532,7 @@ public class MainActivity extends Activity {
         look.spotY = spotY;
         look.spotR = spotR;
         look.spotEv = spotEv;
+        look.filmStrength = filmStrength;
         look.fotuEv = fotuEv;
         look.fotuHighlights = fotuHighlights;
         look.fotuShadows = fotuShadows;
@@ -16497,6 +15795,7 @@ public class MainActivity extends Activity {
         spotY = look.spotY;
         spotR = look.spotR <= 0f ? 0.25f : look.spotR;
         spotEv = look.spotEv;
+        filmStrength = (look.filmStrength >= 0f && look.filmStrength <= 1f) ? look.filmStrength : 1f;
         fotuEv = look.fotuEv;
         fotuHighlights = look.fotuHighlights;
         fotuShadows = look.fotuShadows;
@@ -16563,6 +15862,8 @@ public class MainActivity extends Activity {
             for (Runnable r : fotuRefreshers) r.run();
             refreshFotuPush();
             refreshLocalPanel();
+            setBarProgress(strengthBar, 0f, 1f, filmStrength);
+            if (lrFilmBrowser != null) lrFilmBrowser.refresh();
         }
         setBarProgress(edgeFogBar, 0.0f, 4f, edgeFog);
         setBarProgress(edgeLeaksBar, 0.0f, 4f, edgeLeaks);
@@ -16753,12 +16054,53 @@ public class MainActivity extends Activity {
         return look;
     }
 
+    private void resetOpticsDraftState() {
+        opticsDirty = false;
+        opticsWbDirty = false;
+        opticsDraftShowing = false;
+        wbDecodedPreset = 0;
+        wbDecodedKelvin = 5500f;
+        wbDecodedTint = 0f;
+        opticsPreview.clearCache();
+    }
+
+    private void syncDecodedWbFromCurrent() {
+        wbDecodedPreset = wbPreset;
+        wbDecodedKelvin = wbKelvin;
+        wbDecodedTint = wbTint;
+        opticsWbDirty = false;
+    }
+
+    private boolean editorHasLoadedCurrentFrame() {
+        if (!editorFrameLoaded) return false;
+        if (currentFrame < 0 || currentFrame >= frames.size()) return false;
+        if (sourceUri == null) return false;
+        final Uri u = frames.get(currentFrame).uri;
+        return u != null && u.equals(sourceUri);
+    }
+
     private void saveLookIntoFrames() {
-        if (currentFrame < 0 || currentFrame >= frames.size()) return;
+        if (!editorHasLoadedCurrentFrame()) return;
+        if (opticsWbDirty && isRawFile && !isFotuStock(filmStock) && session != null) {
+            final int kelvin = wbPreset == 6 ? Math.round(wbKelvin)
+                    : WB_KELVIN[Math.max(0, Math.min(6, wbPreset))];
+            final float tint = wbPreset == 6 ? wbTint : 0f;
+            if (wbPreset == 0) {
+                wbUserMul = null;
+            } else if (kelvin > 0) {
+                try {
+                    synchronized (renderMutex) {
+                        if (session != null) {
+                            wbUserMul = SpektraLabEngine.rawMulForKelvin(session, kelvin, tint);
+                        }
+                    }
+                } catch (Throwable ignored) { }
+            }
+        }
         final Frame f = frames.get(currentFrame);
         f.look = captureLook();
-        f.original = showingOriginal;
-        f.edited = f.edited || (f.look != null && f.look.filmStock != null);
+        f.original = (opticsDirty && filmStock != null) ? false : showingOriginal;
+        f.edited = isLookModified(f.look);
     }
 
     private void updateShelfHandle() {
@@ -16825,6 +16167,9 @@ public class MainActivity extends Activity {
         if (!landscapeMode) {
             sourceBar.setVisibility(View.GONE);
             if (shelfHandle != null) shelfHandle.setVisibility(View.GONE);
+            if (comparePill != null) comparePill.setTranslationY(0f);
+            if (previewFoot != null) previewFoot.setTranslationY(0f);
+            applyHistogramLayout(false);
             return;
         }
         if (shelfFoldAnim != null && shelfFoldAnim.isRunning()) return;
@@ -16858,6 +16203,7 @@ public class MainActivity extends Activity {
         resetShelfControls();
         resetFrameChips();
         applyShelfFold(shelfFold);
+        applyHistogramLayout(false);
     }
 
 
@@ -17003,7 +16349,7 @@ public class MainActivity extends Activity {
         // while the strip is on screen the pill rides above it, exactly like
         // the status line, and drops back when the strip is folded away.
         if (comparePill != null) {
-            final float lift = frames.isEmpty() ? 0f : dp(SHELF_H_DP);
+            final float lift = (!landscapeMode || frames.isEmpty()) ? 0f : dp(SHELF_H_DP);
             comparePill.setTranslationY(-lift * (1f - p));
         }
         // The picture follows the fold: it slides under the strip as the strip
@@ -17201,17 +16547,20 @@ public class MainActivity extends Activity {
     private int[] spkSourcePixels(int w, int h, String tier) {
         final SpektraLabEngine.Session s = session;
         if (s == null) return null;
-        final int[] dims = s.exportSource(tier);
-        if (dims == null || dims[0] != w || dims[1] != h) {
-            try {
-                DebugSink.text("strength", "source is "
-                        + (dims == null ? "none" : dims[0] + "x" + dims[1])
-                        + ", frame is " + w + "x" + h + " -- no mix");
-            } catch (Throwable ignored) { }
-            return null;
+        synchronized (renderMutex) {
+            if (s != session) return null;
+            final int[] dims = s.exportSource(tier);
+            if (dims == null || dims[0] != w || dims[1] != h) {
+                try {
+                    DebugSink.text("strength", "source is "
+                            + (dims == null ? "none" : dims[0] + "x" + dims[1])
+                            + ", frame is " + w + "x" + h + " -- no mix");
+                } catch (Throwable ignored) { }
+                return null;
+            }
+            final int[] px = new int[w * h];
+            return s.copyArgbRange(px, 0, h) == w * h ? px : null;
         }
-        final int[] px = new int[w * h];
-        return s.copyArgbRange(px, 0, h) == w * h ? px : null;
     }
 
     /** The second engine has no source output: the file it developed from is the source. */
@@ -17320,6 +16669,90 @@ public class MainActivity extends Activity {
         final int[] out = strengthDev.clone();
         mixTowardSource(out, strengthSrc, filmStrength);
         shown.setPixels(out, 0, strengthW, 0, 0, strengthW, strengthH);
+    }
+
+    private void commitFilmStrength() {
+        if (!uiReady || filmStock == null || showingOriginal) {
+            schedulePersist();
+            return;
+        }
+        scheduleUndo();
+        schedulePersist();
+        final Bitmap cur = lastRenderedBitmap;
+        final boolean canFastMix = strengthDev != null && strengthW > 0 && strengthH > 0
+                && cur != null && !cur.isRecycled()
+                && cur.getWidth() == strengthW && cur.getHeight() == strengthH
+                && strengthDev.length == strengthW * strengthH;
+        if (!canFastMix) {
+            if (isFotuStock(filmStock)) renderFotu();
+            else if (session != null) renderImage();
+            return;
+        }
+        final int gen = strengthCommitGen.incrementAndGet();
+        final int epoch = renderEpoch;
+        final int frame = currentFrame;
+        final float targetStrength = filmStrength;
+        final String tier = strengthTier();
+        final int w = strengthW, h = strengthH;
+        final String stock = filmStock;
+        if (statusText != null) statusText.setText("正在混合胶片强度…");
+        new Thread(() -> {
+            Bitmap mixed = null;
+            boolean needFallback = false;
+            synchronized (strengthMixLock) {
+                if (gen != strengthCommitGen.get() || epoch != renderEpoch
+                        || frame != currentFrame || appPaused) {
+                    return;
+                }
+                if (targetStrength < 0.9995f && strengthSrc == null) {
+                    strengthSrc = fetchStrengthSource(w, h, tier);
+                    if (strengthSrc == null) {
+                        needFallback = true;
+                    }
+                }
+                if (!needFallback && strengthDev != null && strengthDev.length == w * h) {
+                    if (strengthScratch == null || strengthScratch.length != w * h) {
+                        strengthScratch = new int[w * h];
+                    }
+                    System.arraycopy(strengthDev, 0, strengthScratch, 0, strengthDev.length);
+                    if (targetStrength < 0.9995f && strengthSrc != null
+                            && strengthSrc.length == strengthScratch.length) {
+                        mixTowardSource(strengthScratch, strengthSrc, targetStrength);
+                    }
+                    mixed = newFrameBitmap(w, h);
+                    mixed.setPixels(strengthScratch, 0, w, 0, 0, w, h);
+                }
+            }
+            final Bitmap resultBmp = mixed;
+            final boolean fallback = needFallback || resultBmp == null;
+            runOnUiThread(() -> {
+                if (!uiReady || gen != strengthCommitGen.get() || epoch != renderEpoch
+                        || frame != currentFrame || showingOriginal || filmStock == null) {
+                    if (resultBmp != null && !resultBmp.isRecycled()) resultBmp.recycle();
+                    return;
+                }
+                if (fallback) {
+                    if (resultBmp != null && !resultBmp.isRecycled()) resultBmp.recycle();
+                    if (isFotuStock(stock)) renderFotu();
+                    else if (session != null) renderImage();
+                    return;
+                }
+                lastRenderedBitmap = resultBmp;
+                if (compare != null) {
+                    compare.setStandIn(false);
+                    compare.setAfter(resultBmp);
+                }
+                if (histogram != null) histogram.setBitmap(resultBmp);
+                if (currentFrame >= 0 && currentFrame < frames.size()) {
+                    persistLibThumb(frames.get(currentFrame), resultBmp);
+                }
+                refreshComparePill();
+                if (lrFilmBrowser != null) lrFilmBrowser.syncHeaderAndStrength();
+                if (statusText != null) {
+                    statusText.setText("胶片强度 " + Math.round(targetStrength * 100f) + "%");
+                }
+            });
+        }, "strength-commit").start();
     }
 
     /**
@@ -17588,6 +17021,7 @@ public class MainActivity extends Activity {
         }
         frames.add(frame);
         currentFrame = frames.size() - 1;
+        editorFrameLoaded = true;
         resetUndo();             // a new photograph starts its own history
         persistThumb(frame);
         persistLibThumb(frame, beforeBitmap);
@@ -17632,7 +17066,8 @@ public class MainActivity extends Activity {
         final android.app.Dialog dialog = new android.app.Dialog(this);
         final LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
+        sheet.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
 
         final View cap = new View(this);
         cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
@@ -17733,7 +17168,7 @@ public class MainActivity extends Activity {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
             dialog.getWindow().setGravity(android.view.Gravity.BOTTOM);
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dialog.getWindow().setDimAmount(0.55f);
+            dialog.getWindow().setDimAmount(0.42f);
         }
     }
 
@@ -17946,6 +17381,8 @@ public class MainActivity extends Activity {
             // 显示删除的图片」. Empty is the honest state: the strip is right
             // there, and the next tap loads.
             if (!frames.isEmpty()) {
+                editorFrameLoaded = false;
+                resetOpticsDraftState();
                 if (compare != null) { compare.clear(); compare.resetView(); }
                 lastFotuPlain = null;
                 statusText.setText("已删除 · 从下面选一张继续");
@@ -17960,6 +17397,9 @@ public class MainActivity extends Activity {
         // photograph, because they fall back to `beforeBitmap`.
         if (frames.isEmpty()) {
             currentFrame = -1;
+            editorFrameLoaded = false;
+            sourceUri = null;
+            resetOpticsDraftState();
             lastRenderedBitmap = null;
             clearShelfCache();
             if (compare != null) { compare.clear(); compare.resetView(); }
@@ -18017,6 +17457,9 @@ public class MainActivity extends Activity {
         // exactly what the report said.
         fotuSourceDead = null;
         saveLookIntoFrames();
+        editorFrameLoaded = false;
+        resetOpticsDraftState();
+        resetUndo();
         currentFrame = index;
         reopenToOriginal = frame.original;
         suppressBudgetDialog = true;
@@ -18025,18 +17468,25 @@ public class MainActivity extends Activity {
     }
 
     private void setOriginalVisual(boolean on) {
-        if (originalAction == null) return;
-        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setColor(on ? UI_BLUE : UI_PAPER);
-        originalAction.setBackground(bg);
-        if (originalGlyph != null) originalGlyph.setColor(on ? UI_PAPER : UI_BLUE);
-        if (originalLabel != null) originalLabel.setTextColor(on ? UI_PAPER : UI_BLUE);
+        if (originalAction != null) {
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(on ? UI_BLUE : UI_PAPER);
+            originalAction.setBackground(bg);
+            if (originalGlyph != null) originalGlyph.setColor(on ? UI_PAPER : UI_BLUE);
+            if (originalLabel != null) originalLabel.setTextColor(on ? UI_PAPER : UI_BLUE);
+        }
         // **The canvas says which side of the darkroom it is on**, including
         // 原图+辉光, where `after` is a copy of the original rather than null.
-        if (compare != null) compare.setStandIn(on);
+        if (compare != null) {
+            compare.setHolding(false);
+            compare.setSplitMode(false);
+            compare.setStandIn(on);
+        }
         // The pill promises a developed clip; on 原图 there is nothing developed
         // to show, so it goes away with the look.
         refreshLiveBadge();
+        refreshComparePill();
+        if (lrFilmBrowser != null) lrFilmBrowser.syncHeaderAndStrength();
     }
 
     private LinearLayout sectionHead(String title, Runnable reset) {
@@ -18270,6 +17720,7 @@ public class MainActivity extends Activity {
      * 收起（或者根本没有照片）时零延迟。
      */
     private void setShelfExpanded(boolean on) {
+        if (filmShelfHost == null) { shelfExpanded = false; return; }
         if (shelfExpanded == on) return;
         if (on && landscapeMode) return;
         shelfExpanded = on;
@@ -18738,26 +18189,11 @@ public class MainActivity extends Activity {
     private View buildFilmPanel() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        // **The title says it once, in one language.** The bilingual head was a
-        // signpost in a page that is already titled; what belongs beside it are
-        // the two controls the page cannot answer for itself.
         final LinearLayout filmHead = sectionHead("胶片与相纸", this::resetFilmPanel);
-        // **Which engine develops the shelf.** The two machines are not
-        // interchangeable, and eighteen films are sold by both of them: asking
-        // "which engine" on every one of those cards was a sheet before every
-        // render. The switch answers it once, and it decides what the cards
-        // below are previews *of* -- a film only one engine carries is greyed
-        // rather than hidden, because hiding it would make the shelf lie about
-        // what the app can do.
         engineSpkCell = label("SPEK", 7.5f, UI_BLUE, tfBody);
         engineFotuCell = label("FOTU", 7.5f, UI_BLUE, tfBody);
         engineSpkCell.setGravity(android.view.Gravity.CENTER);
         engineFotuCell.setGravity(android.view.Gravity.CENTER);
-        // **The same width, because they are one control.** At 30 and 34 the
-        // pair read as two chips of different sizes with the live one bolted
-        // on (the owner's word: 看着很难受); equal halves read as a switch. 40 dp
-        // holds FOTU with room to breathe and still leaves the title 124 dp on
-        // a 320 dp screen.
         engineSpkCell.setMinWidth(dp(40));
         engineFotuCell.setMinWidth(dp(40));
         engineSpkCell.setPadding(dp(4), 0, dp(4), 0);
@@ -18769,9 +18205,6 @@ public class MainActivity extends Activity {
         final LinearLayout engineBox = new LinearLayout(this);
         engineBox.setOrientation(LinearLayout.HORIZONTAL);
         engineBox.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        // The nudge halo is a glow, not a border: it paints past the cell, so
-        // neither the pair nor the 38 dp head row may clip it (see
-        // `EngineGlowBox`).
         engineBox.setClipChildren(false);
         filmHead.setClipChildren(false);
         engineBox.addView(engineSpkCell, new LinearLayout.LayoutParams(-2, dp(24)));
@@ -18782,9 +18215,7 @@ public class MainActivity extends Activity {
         final LinearLayout.LayoutParams engineLp = new LinearLayout.LayoutParams(-2, -2);
         engineLp.rightMargin = dp(8);
         filmHead.addView(engineBox, beforeReset, engineLp);
-        // **The metering choice, as text in a square box.** The glyph said
-        // *which* of the eight strategies was in force but never said its name;
-        // a mode is a word, and the box around it is the whole decoration.
+
         meterChip = label("", 8.5f, UI_INK, tfHan);
         meterChip.setGravity(android.view.Gravity.CENTER);
         meterChip.setPadding(dp(8), 0, dp(8), 0);
@@ -18793,80 +18224,79 @@ public class MainActivity extends Activity {
         final LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-2, dp(24));
         chipLp.rightMargin = dp(4);
         filmHead.addView(meterChip, beforeReset + 1, chipLp);
+        if (!ENABLE_AUTO_EXPOSURE_UI) meterChip.setVisibility(View.GONE);
         refreshEngineSwitch();
         refreshMeterChip();
-        // **The way into the grid.** A 24 dp square beside the metering chip:
-        // the head already carries the engine switch and the meter, and an
-        // arrow in the same box as those two is the smallest thing that can say
-        // "there is more of this below". It turns 180 degrees when the sheet
-        // opens -- one shape, two positions (see `ChevronToggle`).
-        filmHeadOpen = new ChevronToggle();
-        filmHeadOpen.setContentDescription("展开胶片网格");
-        filmHeadOpen.setOnClickListener(v -> setShelfExpanded(!shelfExpanded));
-        final LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(dp(24), dp(24));
-        openLp.rightMargin = dp(4);
-        filmHead.addView(filmHeadOpen, beforeReset + 2, openLp);
-        // 46, not 38: the engine lamp's spill is 12.5 dp, and a 24 dp cell in a
-        // 38 dp row would have its glow sliced flat 7 dp out. `PANEL_CAP_DP`
-        // carries the extra 8 (see there).
-        panel.addView(filmHead, new LinearLayout.LayoutParams(-1, dp(46)));
+        panel.addView(filmHead, new LinearLayout.LayoutParams(-1, dp(44)));
 
-        // **分类条不动。** 网格长在它下面，它一个像素都不挪 —— 所以两种形状
-        // 读起来是同一张货架，只是多铺了几行。
-        final HorizontalScrollView brandScroll = new HorizontalScrollView(this);
-        brandScroll.setHorizontalScrollBarEnabled(false);
-        brandScroll.setFillViewport(false);
-        brandRow = new LinearLayout(this);
-        brandRow.setOrientation(LinearLayout.HORIZONTAL);
-        brandRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        brandScroll.addView(brandRow, new android.widget.FrameLayout.LayoutParams(-2, dp(38)));
-        panel.addView(brandScroll, new LinearLayout.LayoutParams(-1, dp(38)));
+        lrFilmBrowser = new LrFilmBrowserView(this, tfHan, tfBody, new LrFilmBrowserView.Host() {
+            @Override public List<LrFilmBrowserView.CategoryEntry> getCategories() {
+                return buildLrCategories();
+            }
+            @Override public List<LrFilmBrowserView.FilmEntry> getFilmsForCategory(String categoryId) {
+                return buildLrFilms(categoryId);
+            }
+            @Override public List<LrFilmBrowserView.PresetEntry> getPresets() {
+                return buildLrPresets();
+            }
+            @Override public android.widget.FrameLayout buildThumbBox(
+                    String cardId, String caption, boolean isCategoryThumb) {
+                return buildLrThumbBox(cardId, caption, isCategoryThumb);
+            }
+            @Override public Bitmap getCategoryThumbBitmap(String categoryId, String repCardId) {
+                return getLrCategoryThumbBitmap(categoryId, repCardId);
+            }
+            @Override public boolean isShowingOriginal() {
+                return showingOriginal;
+            }
+            @Override public boolean hasActiveFilm() {
+                return filmStock != null && !showingOriginal;
+            }
+            @Override public float getFilmStrength() {
+                return filmStrength;
+            }
+            @Override public void onStrengthPreview(float value) {
+                filmStrength = value;
+                setBarProgress(strengthBar, 0f, 1f, value);
+            }
+            @Override public void onStrengthCommit() {
+                commitFilmStrength();
+            }
+            @Override public void onSelectOriginal() {
+                toggleOriginal();
+            }
+            @Override public void onSelectFilm(String cardId, int filmIndex) {
+                pickFilmCard(cardId, filmIndex);
+            }
+            @Override public void onCategoryChanged(String categoryId) {
+                brandFilter = categoryId == null ? "all" : categoryId;
+                if (!prefetchRunning) startPrefetch();
+            }
+            @Override public void onApplyPreset(int index, boolean builtin) {
+                if (builtin) {
+                    applyDesktopBaseline();
+                } else {
+                    final org.json.JSONArray list = presetList();
+                    final org.json.JSONObject p = (index >= 0 && index < list.length())
+                            ? list.optJSONObject(index) : null;
+                    if (p != null) applyPreset(p);
+                }
+            }
+            @Override public void onSavePreset() {
+                saveCurrentPreset();
+            }
+            @Override public void onManagePresets() {
+                showPresetsPanel();
+            }
+        });
+        panel.addView(lrFilmBrowser, new LinearLayout.LayoutParams(-1, -2));
 
-        filmScroll = new HorizontalScrollView(this);
-        filmScroll.setHorizontalScrollBarEnabled(false);
-        filmScroll.setClipToPadding(false);
-        filmScroll.setFillViewport(false);
-        filmCardStrip = new LinearLayout(this);
-        filmCardStrip.setOrientation(LinearLayout.HORIZONTAL);
-        filmCardStrip.setGravity(android.view.Gravity.TOP);
-        filmCardStrip.setPadding(0, dp(9), 0, dp(8));
-        filmScroll.addView(filmCardStrip, new android.widget.FrameLayout.LayoutParams(-2, -1));
-        // **One host, two shapes.** Portrait holds the horizontal scroller,
-        // landscape holds the same strip as a two-column grid; `applyFilmShelfMode`
-        // hands the strip over when the phone turns.
-        // **一只容器，两种形状。** 竖屏收起时里面是那条横条，展开时是同一位置
-        // 上的一面网格；两者都填满这只盒子，靠可见性切换（见 `swapShelfShape`）。
-        // `clipChildren` 让高度变化变成「抽屉被拉开」：多出来的行从下沿被裁出。
-        filmShelfHost = new android.widget.FrameLayout(this);
-        filmShelfHost.setClipChildren(true);
-        filmShelfHost.addView(filmScroll, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        filmGridScroll = new android.widget.ScrollView(this);
-        filmGridScroll.setVerticalScrollBarEnabled(false);
-        filmGridScroll.setClipToPadding(false);
-        filmGridScroll.setVisibility(View.GONE);
-        filmShelfHost.addView(filmGridScroll, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        // 向上轻扫 = 展开网格（见 `onShelfSwipe`）。监听挂在滚动条上，因为
-        // `OnTouchListener` 先于 `HorizontalScrollView` 自己的处理跑。
-        filmScroll.setOnTouchListener((v, ev) -> onShelfSwipe(ev));
-        panel.addView(filmShelfHost, new LinearLayout.LayoutParams(-1, dp(SHELF_BAR_DP)));
-
-        // **One bar, and a list behind it.** The shelf of paper boxes was the
-        // wrong shape for this row: two or three boxes fit, the rest needed a
-        // sideways swipe, and what a paper row has to answer is only "which
-        // sheet is in it". The bar states that on one line and opens the list
-        // -- with the notes and the refusals -- on a tap.
         LinearLayout paperRow = new LinearLayout(this);
         paperRow.setOrientation(LinearLayout.HORIZONTAL);
         paperRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         final TextView paperCaption = label("相纸 / 拷贝片", 7.5f, UI_MUTED, tfHan);
         paperCaption.setSingleLine(true);
-        // The caption is the only way back to the full list, and a 10 dp line of
-        // text is not a target: padding makes it 26 dp tall without growing the
-        // row.
         paperCaption.setPadding(0, dp(8), 0, dp(8));
-        // Long-press keeps the old list, notes and all. The strip carries only
-        // the sheets this film can take; "why can't I use the silver paper" is a
-        // question the list answers in one line.
         paperCaption.setOnLongClickListener(v -> { showPaperPicker(); return true; });
         LinearLayout.LayoutParams paperCapLp = new LinearLayout.LayoutParams(-2, -2);
         paperCapLp.rightMargin = dp(8);
@@ -18880,6 +18310,201 @@ public class MainActivity extends Activity {
         panel.addView(paperRow, new LinearLayout.LayoutParams(-1, dp(35)));
         rebuildPaperCards();
         return panel;
+    }
+
+    private String pickRepStockForCategory(String catId) {
+        final String preferred;
+        if ("all".equals(catId)) preferred = "cinestill_800t";
+        else if ("color".equals(catId)) preferred = "kodak_portra_400";
+        else if ("mono".equals(catId)) preferred = "ilford_hp5_plus_400";
+        else if ("reversal".equals(catId)) preferred = "fujifilm_velvia_100";
+        else if ("cine".equals(catId)) preferred = "kodak_vision3_500t";
+        else if ("kodak".equals(catId)) preferred = "kodak_gold_200";
+        else if ("fujifilm".equals(catId)) preferred = "fujifilm_c200";
+        else if ("ilford".equals(catId)) preferred = "ilford_hp5_plus_400";
+        else if ("cinestill".equals(catId)) preferred = "cinestill_800t";
+        else preferred = null;
+
+        if (preferred != null && filmIds.contains(preferred) && matchesFilter(preferred, catId)) {
+            return preferred;
+        }
+        for (int i = 0; i < filmIds.size(); ++i) {
+            final String id = filmIds.get(i);
+            if (matchesFilter(id, catId)) return id;
+        }
+        for (int i = 0; i < fotuIds.size(); ++i) {
+            final String fid = fotuIds.get(i);
+            if (fotuMerged(fid)) continue;
+            final String id = FotuFilm.PREFIX + fid;
+            if (matchesFilter(id, catId)) return id;
+        }
+        return null;
+    }
+
+    private String captionForCardId(String cardId) {
+        if (cardId == null) return "";
+        if ("original".equals(cardId)) return "原图";
+        if (cardId.startsWith(FotuFilm.PREFIX)) {
+            final int idx = fotuIds.indexOf(FotuFilm.idOf(cardId));
+            return idx >= 0 ? fotuCardCaption(idx) : stockDisplay(cardId);
+        }
+        final int idx = filmIds.indexOf(cardId);
+        return idx >= 0 ? cardCaption(idx) : stockDisplay(cardId);
+    }
+
+    private List<LrFilmBrowserView.CategoryEntry> buildLrCategories() {
+        final List<LrFilmBrowserView.CategoryEntry> out = new ArrayList<>();
+        final String activeCard = (filmStock != null && !showingOriginal) ? cardKeyFor(filmStock) : null;
+        final String activeName = activeCard != null ? stockDisplay(filmStock) : null;
+        for (int i = 0; i < BRAND_IDS.length; ++i) {
+            final String id = BRAND_IDS[i];
+            final int count = brandCount(id);
+            if (count <= 0) continue;
+            final String repId = pickRepStockForCategory(id);
+            final String repCap = repId == null ? BRAND_NAMES[i] : captionForCardId(repId);
+            final String activeInCat = (activeCard != null && !"all".equals(id)
+                    && matchesFilter(activeCard, id)) ? activeName : null;
+            out.add(new LrFilmBrowserView.CategoryEntry(
+                    id, BRAND_NAMES[i], count, repId, repCap, activeInCat));
+        }
+        return out;
+    }
+
+    private String filmSubtitleFor(String id, boolean available) {
+        if ("original".equals(id)) return "未套用胶片 · 保留相机原始影调";
+        final StringBuilder sb = new StringBuilder();
+        if (isCineCard(id)) sb.append("电影胶片");
+        else if (isReversalCard(id)) sb.append("彩色反转片");
+        else if (isMonoCard(id)) sb.append("黑白负片");
+        else sb.append("彩色负片");
+        final boolean dual = !isFotuStock(id) && fotuTwinOf(id) != null;
+        if (dual) sb.append(" · 双引擎");
+        if (!available) {
+            sb.append("fotu".equals(shelfEngine)
+                    ? " · 仅 SpektraLab 引擎" : " · 仅 fotufilm 引擎");
+        }
+        return sb.toString();
+    }
+
+    private List<LrFilmBrowserView.FilmEntry> buildLrFilms(String categoryId) {
+        filmCardImages.clear();
+        final List<LrFilmBrowserView.FilmEntry> out = new ArrayList<>();
+        final String filter = categoryId == null ? "all" : categoryId;
+        if ("all".equals(filter)) {
+            out.add(new LrFilmBrowserView.FilmEntry(
+                    "original", -1, "原图", filmSubtitleFor("original", true),
+                    true, true, showingOriginal || filmStock == null));
+        }
+        for (int i = 0; i < filmIds.size(); ++i) {
+            final String id = filmIds.get(i);
+            if (!matchesFilter(id, filter)) continue;
+            final boolean avail = engineHas(id);
+            final boolean active = avail && filmStock != null && !showingOriginal
+                    && cardShowsStock(id, filmStock);
+            final String title = shortStockName(filmLabels.get(i));
+            out.add(new LrFilmBrowserView.FilmEntry(
+                    id, i, title, filmSubtitleFor(id, avail), false, avail, active));
+        }
+        for (int i = 0; i < fotuIds.size(); ++i) {
+            final String fid = fotuIds.get(i);
+            if (fotuMerged(fid)) continue;
+            final String id = FotuFilm.PREFIX + fid;
+            if (!matchesFilter(id, filter)) continue;
+            final boolean avail = engineHas(id);
+            final boolean active = avail && filmStock != null && !showingOriginal
+                    && cardShowsStock(id, filmStock);
+            final String title = shortStockName(fotuCardCaption(i));
+            out.add(new LrFilmBrowserView.FilmEntry(
+                    id, -2, title, filmSubtitleFor(id, avail), false, avail, active));
+        }
+        return out;
+    }
+
+    private List<LrFilmBrowserView.PresetEntry> buildLrPresets() {
+        final List<LrFilmBrowserView.PresetEntry> out = new ArrayList<>();
+        out.add(new LrFilmBrowserView.PresetEntry(
+                -1, "电脑版基准", "EDR 关 · 高光保护 0 · 色相校正 关", true));
+        final org.json.JSONArray list = presetList();
+        for (int i = 0; i < list.length(); ++i) {
+            final org.json.JSONObject p = list.optJSONObject(i);
+            if (p == null) continue;
+            final org.json.JSONObject look = p.optJSONObject("look");
+            final String stock = look == null ? "" : look.optString("film", "");
+            final String detail = stock.isEmpty() ? "自定义调色参数" : stockDisplay(stock);
+            out.add(new LrFilmBrowserView.PresetEntry(
+                    i, p.optString("name", "预设"), detail, false));
+        }
+        return out;
+    }
+
+    private android.widget.FrameLayout buildLrThumbBox(
+            String id, String caption, boolean isCategoryThumb) {
+        final boolean original = "original".equals(id);
+        final boolean available = original || engineHas(id);
+        final String twin = (isCategoryThumb || original || isFotuStock(id)) ? null : fotuTwinOf(id);
+        final String key = cardKeyFor(id);
+
+        final FilmCardBox imageBox = new FilmCardBox();
+        imageBox.dual = twin != null;
+        imageBox.setBackgroundColor(original ? UI_PAPER : UI_GROUND);
+        if (!isCategoryThumb) {
+            filmCardImages.put(id, imageBox);
+        }
+
+        if (original) {
+            TextView mark = label("—", 18, UI_MUTED, tfDisplay);
+            mark.setGravity(android.view.Gravity.CENTER);
+            imageBox.addView(mark, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        } else if (id == null || (!isCategoryThumb && !available)) {
+            imageBox.addView(new FilmCoverView(this, id, caption),
+                    new android.widget.FrameLayout.LayoutParams(-1, -1));
+        } else if (!isCategoryThumb && !filmThumbs.containsKey(thumbKey(key)) && prefetchFailureShown(key)) {
+            imageBox.addView(unavailableTile(), new android.widget.FrameLayout.LayoutParams(-1, -1));
+        } else if (beforeBitmap == null
+                || (!cardHasPicture(id, key) && (isCategoryThumb || !shelfQueued(id)))) {
+            imageBox.addView(new FilmCoverView(this, id, caption),
+                    new android.widget.FrameLayout.LayoutParams(-1, -1));
+        } else {
+            Bitmap preview = filmThumbs.get(thumbKey(key));
+            if (preview == null && filmStock != null && !showingOriginal
+                    && cardShowsStock(id, filmStock)) {
+                preview = lastRenderedBitmap;
+            }
+            final boolean unrendered = preview == null;
+            ImageView thumb = new ImageView(this);
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumb.setImageBitmap(unrendered ? beforeBitmap : preview);
+            if (unrendered) {
+                thumb.setAlpha(0.55f);
+            }
+            imageBox.addView(thumb, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            if (unrendered) {
+                try {
+                    final View scrim = new View(this);
+                    scrim.setBackgroundColor(0x99000000);
+                    imageBox.addView(scrim, new android.widget.FrameLayout.LayoutParams(-1, -1));
+                    final Loaders.Bars bars = new Loaders.Bars(this, 0xF8F6F3EA, 0.85f);
+                    final android.widget.FrameLayout.LayoutParams blp =
+                            new android.widget.FrameLayout.LayoutParams(-2, -2);
+                    blp.gravity = android.view.Gravity.CENTER;
+                    imageBox.addView(bars, blp);
+                } catch (Throwable t) {
+                    DebugSink.text("boot", "card loader failed: " + t);
+                }
+            }
+        }
+        return imageBox;
+    }
+
+    private Bitmap getLrCategoryThumbBitmap(String categoryId, String repCardId) {
+        if (beforeBitmap == null || repCardId == null) return null;
+        final String key = cardKeyFor(repCardId);
+        Bitmap b = filmThumbs.get(thumbKey(key));
+        if (b != null) return b;
+        if (filmStock != null && !showingOriginal && cardShowsStock(repCardId, filmStock)) {
+            return lastRenderedBitmap;
+        }
+        return null;
     }
 
     private String brandOf(String id) {
@@ -18924,30 +18549,7 @@ public class MainActivity extends Activity {
     }
 
     private void rebuildBrandRow() {
-        if (brandRow == null) return;
-        brandRow.removeAllViews();
-        for (int i = 0; i < BRAND_IDS.length; ++i) {
-            final String id = BRAND_IDS[i];
-            final int count = brandCount(id);
-            if (count == 0) continue;
-            TextView tab = label(BRAND_NAMES[i] + " " + count,
-                    8.5f, id.equals(brandFilter) ? UI_BLUE : UI_MUTED,
-                    cjkTab(id) ? tfHan : tfBody);
-            tab.setGravity(android.view.Gravity.CENTER_VERTICAL);
-            tab.setPadding(0, 0, dp(20), 0);
-            if (id.equals(brandFilter)) {
-                tab.setPaintFlags(tab.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
-            }
-            tab.setOnClickListener(v -> {
-                brandFilter = id;
-                rebuildBrandRow();
-                rebuildFilmCards();
-                // A new shelf's cards are the ones now on screen: let the queue
-                // take them first instead of finishing a brand nobody is looking at.
-                if (!prefetchRunning) startPrefetch();
-            });
-            brandRow.addView(tab, new LinearLayout.LayoutParams(-2, dp(38)));
-        }
+        if (lrFilmBrowser != null) lrFilmBrowser.refresh();
     }
 
     private String shortStockName(String label) {
@@ -18992,7 +18594,7 @@ public class MainActivity extends Activity {
     private android.graphics.drawable.GradientDrawable cellBorder(boolean active) {
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
         bg.setCornerRadius(dp(8));
-        bg.setColor(active ? LrTheme.BG_CARD_ACTIVE : LrTheme.BG_CARD);
+        bg.setColor(active ? LrTheme.BG_CARD_ACTIVE_GLASS : LrTheme.BG_CARD_GLASS);
         bg.setStroke(dp(1), active ? accentSoft() : LrTheme.BORDER);
         return bg;
     }
@@ -19000,7 +18602,7 @@ public class MainActivity extends Activity {
     private android.graphics.drawable.GradientDrawable cardBorder(boolean active) {
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
         bg.setCornerRadius(dp(8));
-        bg.setColor(active ? LrTheme.BG_CARD_ACTIVE : LrTheme.BG_CARD);
+        bg.setColor(active ? LrTheme.BG_CARD_ACTIVE_GLASS : LrTheme.BG_CARD_GLASS);
         bg.setStroke(dp(active ? 1.5f : 1f), active ? UI_BLUE : LrTheme.BORDER);
         return bg;
     }
@@ -19110,10 +18712,13 @@ public class MainActivity extends Activity {
      * of the key now, so an entry written against another picture can never be
      * read for this one, whoever writes it and whenever.
      */
-    private String thumbKey(String cardKey) {
+    private String thumbKeyFor(Uri uri, String cardKey) {
         if (cardKey == null) return "-";
-        final Uri src = sourceUri;
-        return (src == null ? "-" : src.toString()) + "|" + cardKey;
+        return (uri == null ? "-" : uri.toString()) + "|" + cardKey;
+    }
+
+    private String thumbKey(String cardKey) {
+        return thumbKeyFor(sourceUri, cardKey);
     }
 
     private static String cardKeyFor(String stock) {
@@ -19534,50 +19139,11 @@ public class MainActivity extends Activity {
     }
 
     private void rebuildFilmCards() {
-        if (filmCardStrip == null) return;
-        // 这一趟每一格的宽高都按当前列数算好，`addFilmCard` / `addShelfCard`
-        // 都读它 —— 卡片尺寸只有一个来源。
-        measureShelfCell();
-        final int keepScroll = filmScroll == null ? 0 : filmScroll.getScrollX();
-        filmCardStrip.removeAllViews();
-        filmCards.clear();
-        filmCardImages.clear();
-        filmGridRow = null;
-        addFilmCard("original", "原图", -1);
-        // **One row, both engines.** The first engine's shelf keeps its order --
-        // it is the order the app has always had -- and the second engine's own
-        // films follow, by brand, with the ones it shares with the first engine
-        // left out: those already have a card, drawn once, from the pair.
-        for (int i = 0; i < filmIds.size(); ++i) {
-            final String id = filmIds.get(i);
-            if (!matchesFilter(id, brandFilter)) continue;
-            addFilmCard(id, cardCaption(i), i);
-        }
-        for (int i = 0; i < fotuIds.size(); ++i) {
-            final String fid = fotuIds.get(i);
-            if (fotuMerged(fid)) continue;
-            final String id = FotuFilm.PREFIX + fid;
-            if (!matchesFilter(id, brandFilter)) continue;
-            // Index -2 marks "not a filmIds entry"; the id carries the stock, so
-            // nothing has to be looked up.
-            addFilmCard(id, fotuCardCaption(i), -2);
-        }
-        if (filmCols > 1 && filmGridRow != null) {
-            // 最后一排不满就补空位：weight=1 的卡片会自己撑满整行。
-            while (filmGridRow.getChildCount() < filmCols) {
-                filmGridRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-            }
-        }
-        updateFilmSelection();
-        // Rebuilding is a deliberate act (import, brand switch): restore where
-        // the user was looking rather than snapping back to the first card.
-        // A grid scrolls the column, not a strip: restoring scrollX there is a
-        // no-op, and the right thing to keep is the column's own scrollY.
-        if (filmCols <= 1 && filmScroll != null) {
-            filmScroll.post(() -> filmScroll.scrollTo(keepScroll, 0));
+        if (lrFilmBrowser != null) {
+            lrFilmBrowser.refresh();
         }
         try {
-            DebugSink.text("film-shelf", "films=" + filmIds.size() + " cards=" + filmCards.size()
+            DebugSink.text("film-shelf", "films=" + filmIds.size()
                     + " brand=" + brandFilter + " thumbs=" + filmThumbs.size());
         } catch (Throwable ignored) { }
     }
@@ -19595,29 +19161,24 @@ public class MainActivity extends Activity {
      * and a card whose picture is genuinely missing re-queues the render.
      */
     private void healShelfOnEntry() {
-        if (filmCardStrip == null || filmCards.isEmpty()) return;
         boolean stale = false;
-        int missing = 0;
-        for (int i = 0; i < filmCards.size(); ++i) {
-            final Object tag = filmCards.get(i).getTag();
-            if (!(tag instanceof String)) continue;
-            final String id = (String) tag;
+        for (java.util.Map.Entry<String, android.widget.FrameLayout> e : filmCardImages.entrySet()) {
+            final String id = e.getKey();
             if ("original".equals(id)) continue;
-            final android.view.View box = filmCardImages.get(id);
-            if (!(box instanceof android.view.ViewGroup)) continue;
+            final android.widget.FrameLayout box = e.getValue();
+            if (box == null) continue;
             final boolean have = filmThumbs.containsKey(thumbKey(id))
                     || filmThumbs.containsKey(thumbKey(cardKeyFor(id)));
-            if (have) {
-                // picture + scrim + bars = the loader is still on screen
-                if (((android.view.ViewGroup) box).getChildCount() > 1) { stale = true; break; }
-            } else {
-                ++missing;
+            if (have && box.getChildCount() > 1) {
+                stale = true;
+                break;
             }
         }
-        markFile("shelf heal stale=" + stale + " missing=" + missing
-                + " thumbs=" + filmThumbs.size() + " cards=" + filmCards.size());
-        if (stale) rebuildFilmCards();
-        else if (missing > 0) ensureShelfQueue();
+        if (stale) {
+            rebuildFilmCards();
+        } else {
+            ensureShelfQueue();
+        }
     }
 
     /**
@@ -19645,33 +19206,31 @@ public class MainActivity extends Activity {
      * checks the conditions itself and says so in `boot.txt` when it kicks.
      */
     private void ensureShelfQueue() {
-        if (session == null || beforeBitmap == null) return;      // no frame yet: normal
+        if (frameLoading || session == null || beforeBitmap == null || sourceUri == null) return;
         if (prefetchRunning || prefetchSpkRunning || prefetchFotuRunning) { queueTries = 0; return; }
-        // A render in flight is the case this exists for: the kick declined, the
-        // render ends, and nothing else asks. Three tries, 900 ms apart, and
-        // then it is `onResume` / the next render / the next tap's business.
         if (rendering || fotuRendering || wbDecoding) {
             if (queueTries++ < 3) uiHandler.postDelayed(this::ensureShelfQueue, 900);
             return;
         }
         if (appPaused || batchExportRunning) return;
-        // Same rule as `startPrefetch`: a neutral shelf has nothing to queue.
         if (shelfEngine.isEmpty()) return;
         final String passEngine = shelfEngine;
         int missing = 0;
-        for (int i = 0; i < filmCards.size(); ++i) {
-            final Object tag = filmCards.get(i).getTag();
-            if (!(tag instanceof String)) continue;
-            final String id = (String) tag;
-            if ("original".equals(id)) continue;
+        for (int i = 0; i < filmIds.size(); ++i) {
+            final String id = filmIds.get(i);
             if (!engineHasFor(id, passEngine)) continue;
-            if (filmThumbs.containsKey(thumbKey(cardKeyFor(id)))) continue;
-            ++missing;
+            if (!filmThumbs.containsKey(thumbKey(cardKeyFor(id)))) ++missing;
+        }
+        for (int i = 0; i < fotuIds.size(); ++i) {
+            final String fid = fotuIds.get(i);
+            if (fotuMerged(fid)) continue;
+            final String id = FotuFilm.PREFIX + fid;
+            if (!engineHasFor(id, passEngine)) continue;
+            if (!filmThumbs.containsKey(thumbKey(cardKeyFor(id)))) ++missing;
         }
         queueTries = 0;
         if (missing == 0) return;
-        markFile("queue: kick missing=" + missing + " engine="
-                + (shelfEngine.isEmpty() ? "neutral/spk" : shelfEngine));
+        markFile("queue: kick missing=" + missing + " engine=" + shelfEngine);
         startPrefetch();
     }
 
@@ -19955,17 +19514,14 @@ public class MainActivity extends Activity {
      *  queue that filled a card every second yanked the strip out from under
      *  whoever was scrolling through it. */
     private void updateCardThumb(String id) {
-        // The stock that just finished is not necessarily the id its card is
-        // filed under: a film both engines ship is drawn on one card.
-        final android.widget.FrameLayout box = filmCardImages.get(cardKeyFor(id));
+        final String key = cardKeyFor(id);
+        if (lrFilmBrowser != null) {
+            lrFilmBrowser.onThumbReady(key);
+        }
+        final android.widget.FrameLayout box = filmCardImages.get(key);
         Bitmap thumb = filmThumbs.get(thumbKey(id));
-        if (thumb == null) thumb = filmThumbs.get(thumbKey(cardKeyFor(id)));
+        if (thumb == null) thumb = filmThumbs.get(thumbKey(key));
         if (box == null || thumb == null) {
-            // **Never silent.** These two are the only ways a finished picture
-            // fails to reach its card, and both used to leave the loader
-            // spinning with no trace at all.
-            markFile("thumb " + (box == null ? "no-box " : "no-map ") + id
-                    + " thumbs=" + filmThumbs.size());
             return;
         }
         ImageView img = new ImageView(this);
@@ -19973,10 +19529,6 @@ public class MainActivity extends Activity {
         img.setImageBitmap(thumb);
         box.removeAllViews();
         box.addView(img, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        // The card used to swap from the placeholder to the picture in a single
-        // frame; across a shelf being filled 54 times that reads as a twitch.
-        // 1.08 -> 1.00 over 240 ms lets the picture ease out of its own
-        // over-scale and settle.
         img.setAlpha(0f);
         img.setScaleX(1.08f);
         img.setScaleY(1.08f);
@@ -19986,21 +19538,24 @@ public class MainActivity extends Activity {
                 .start();
     }
 
-    /** 卡片缩略图的像素宽：竖屏 86 dp（一张横卡），横屏 150 dp（网格）。 */
+    /** 卡片缩略图的像素宽：竖屏/分类小图 96 dp，横屏适当放大保持清晰。 */
     private int shelfThumbWidthPx() {
-        // 横屏的卡片宽（150）；竖屏的横条和网格里的卡片一样宽（86），
-        // 所以同一份缩略图在两种形状里都能用，切回去不用重渲。
-        return filmCols == 2 ? dp(150) : Math.max(1, dp(86));
+        return Math.max(1, dp(96));
     }
 
     private void cacheFilmThumb(String stock, Bitmap rendered) {
-        if (stock == null || rendered == null) return;
+        cacheFilmThumbFor(sourceUri, renderEpoch, stock, rendered);
+    }
+
+    private void cacheFilmThumbFor(Uri uri, int epoch, String stock, Bitmap rendered) {
+        if (uri == null || epoch != renderEpoch || !uri.equals(sourceUri)
+                || stock == null || rendered == null || rendered.isRecycled()) return;
         try {
             final int w = shelfThumbWidthPx();
             final int h = Math.max(1, Math.round(w * rendered.getHeight() / (float) rendered.getWidth()));
             // One card, one key: a merged film's render is filed under the card
             // it is drawn on, whichever engine developed it.
-            filmThumbs.put(thumbKey(cardKeyFor(stock)),
+            filmThumbs.put(thumbKeyFor(uri, cardKeyFor(stock)),
                     Bitmap.createScaledBitmap(rendered, w, h, true));
         } catch (Throwable ignored) { }
     }
@@ -20008,45 +19563,8 @@ public class MainActivity extends Activity {
     private void updateFilmSelection() { updateFilmSelection(false); }
 
     private void updateFilmSelection(boolean scrollToCurrent) {
-        View target = null;
-        for (View card : filmCards) {
-            Object tag = card.getTag();
-            String id = tag == null ? "" : tag.toString();
-            boolean active = "original".equals(id) ? showingOriginal
-                    : (filmStock != null && !showingOriginal && cardShowsStock(id, filmStock));
-            card.setBackground(cardBorder(active));
-            // **The shelf says which film is loaded by size, not only by a
-            // 1 dp outline.** 1.05 against 1.00 is read from across a room;
-            // the outline alone was invisible at arm's length. Guarded on the
-            // current value, because a render calls this ~15 times and each
-            // call would otherwise queue another animator.
-            if (card instanceof FilmCardBox) {
-                ((FilmCardBox) card).settle(active ? 1.05f : 1f);
-            }
-            android.view.ViewGroup group = (android.view.ViewGroup) card;
-            if (group.getChildCount() > 1) {
-                ((TextView) group.getChildAt(1)).setTextColor(active ? UI_BLUE : UI_INK);
-            }
-            if (active) target = card;
-        }
-        if (scrollToCurrent && target != null) {
-            final View view = target;
-            if (filmCols <= 1 && filmScroll != null) {
-                filmScroll.post(() -> filmScroll.smoothScrollTo(Math.max(0, view.getLeft() - dp(8)), 0));
-            } else if (panelScroll != null) {
-                // The card lives some rows down the column; walk up to the
-                // scroller and take its top.
-                panelScroll.post(() -> {
-                    int y = 0;
-                    View v = view;
-                    while (v != null && v != panelScroll) {
-                        y += v.getTop();
-                        final android.view.ViewParent up = v.getParent();
-                        v = up instanceof View ? (View) up : null;
-                    }
-                    panelScroll.smoothScrollTo(0, Math.max(0, y - dp(8)));
-                });
-            }
+        if (lrFilmBrowser != null) {
+            lrFilmBrowser.refresh();
         }
         // The meter belongs to whichever engine is developing this frame.
         refreshMeterChip();
@@ -20127,9 +19645,15 @@ public class MainActivity extends Activity {
             printStock = FotuFilm.defaultMedium(FotuFilm.idOf(id));
         }
         showingOriginal = false;
+        opticsDraftGen.incrementAndGet();
+        opticsDraftWanted = false;
+        opticsDraftShowing = false;
+        opticsDirty = false;
+        opticsWbDirty = false;
         updateFilmSelection();
         refreshPaperLabel();
         refreshHueOwnMark();
+        refreshOpticsModeBar();
         // The 冲印 page is a different panel for this engine.
         setTab(activeTabIndex);
         refreshPanelLocks();
@@ -20153,31 +19677,28 @@ public class MainActivity extends Activity {
         // it is always valid and always says what it is.
         if (printIds.indexOf(printStock) < 0 && !PAPER_SCAN.equals(printStock))
             printStock = PAPER_SCAN;
+        opticsDraftGen.incrementAndGet();
+        opticsDraftWanted = false;
+        opticsDraftShowing = false;
+        opticsDirty = false;
+        final boolean needWb = opticsWbDirty;
+        opticsWbDirty = false;
         refreshViewLock();
-        // **The paper survives the film.**
-        //
-        // 1.6.13y sent 无相纸 on *every* pick ("picking a film re-asks the
-        // question"), so a sheet chosen once was thrown away by the next tap on
-        // the shelf, and every film looked like it was being developed without
-        // one. The owner, 2026-11-19: the first pick landing on 无相纸 is
-        // right; later picks must keep the sheet that is already on the row.
-        //
-        // One exception, and it is a physical one: a colour paper under a
-        // silver negative prints sepia, which reads as "the black-and-white
-        // film is broken" rather than "the paper is wrong". So only a sheet
-        // that cannot apply at all is replaced -- by the film's declared paper
-        // when it has one, and by 无相纸 (always valid) when it does not.
         if (!PAPER_SCAN.equals(printStock)
                 && !paperFitsFilm(printStock, isMonochromeStock(filmStock))) {
             final String declared = filmTargetPrints.get(filmStock);
             printStock = declared != null && printIds.contains(declared) ? declared : PAPER_SCAN;
         }
         showingOriginal = false;
+        setOriginalVisual(false);
         updateFilmSelection();
-        // The paper row has nothing to say for a slide: refresh before the
-        // render so the label and the picture cannot disagree.
         refreshPaperLabel();
         refreshHueOwnMark();
+        refreshOpticsModeBar();
+        if (needWb && isRawFile && rawFilePath != null) {
+            redecodeWithWhiteBalance();
+            return;
+        }
         onStockChanged();
     }
 
@@ -21142,277 +20663,364 @@ public class MainActivity extends Activity {
     private TextView[] viewCatChips;
 
 
-    /**
-     * The rendered result's own RGB distribution.
-     *
-     * <p>Three channels over one 256-bin axis, composited with SCREEN so the
-     * places where all three overlap read as white -- that is the shape a
-     * useful histogram has, and plain alpha over alpha turns the overlap into
-     * mud. Three things make it legible at 148 x 54 dp:
-     *
-     * <ul>
-     *   <li>the vertical scale is a high percentile of the column heights, not
-     *       the maximum. A night frame is half black, one bin at 0 then owns
-     *       the peak and everything else is flattened into the floor;</li>
-     *   <li>the bins get a 1-2-1 pass before they are drawn, so a single-bin
-     *       spike reads as a peak rather than a one-pixel needle that the
-     *       column downsampler may or may not land on;</li>
-     *   <li>clipping is counted, not guessed: past a tenth of a percent at
-     *       either end a marker appears in that corner.</li>
-     * </ul>
-     */
-    private static class HistogramView extends View {
-        /** A tenth of a percent of the samples: below this it is noise. */
-        private static final double CLIP_SHARE = 0.001;
-        /** The three traces' colours, shared with the curve page's backdrop. */
-        static final int RED = 0xFFFF5A4E, GREEN = 0xFF47D97A, BLUE = 0xFF4E9BFF;
 
-        private final int[] r = new int[256], g = new int[256], b = new int[256];
-        private final int[] rs = new int[256], gs = new int[256], bs = new int[256];
-        /** Rec.709 luma: the 亮度 curve edits this, not the three channels. */
-        private final int[] y = new int[256], ys = new int[256];
-        private int clipLo, clipHi, samples = 1;
-        /** Told when the bins moved, so the curve page's backdrop repaints too. */
-        private Runnable onChanged;
-        private final android.graphics.Paint paint =
-                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final android.graphics.Path path = new android.graphics.Path();
-        private final android.graphics.Path plate = new android.graphics.Path();
-        private final android.graphics.RectF box = new android.graphics.RectF();
-        private final boolean screenBlend;
+    private LinearLayout opticsModeBar;
+    private TextView opticsModeChip, opticsModeHint, opticsApplyBtn;
+    private final Object opticsDraftLock = new Object();
+    private volatile boolean opticsDraftWanted = false;
+    private volatile boolean opticsDraftDragging = false;
+    private Thread opticsDraftThread = null;
+    private final java.util.concurrent.atomic.AtomicInteger opticsDraftGen =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private int opticsHistCounter = 0;
+    private int[] opticsHistScratch = null;
 
-        HistogramView(android.content.Context c) {
-            super(c);
-            // Paint.setBlendMode arrived in API 29; before that the fills fall
-            // back to straight alpha, which is duller but never wrong.
-            screenBlend = android.os.Build.VERSION.SDK_INT >= 29;
+    private boolean shouldUseOpticsDraft() {
+        return beforeBitmap != null && !beforeBitmap.isRecycled()
+                && (filmStock == null || (activeTabIndex == 2 && opticsSourceMode));
+    }
+
+    private float[] relativeWbGainForPreview() {
+        if (wbPreset == 0 && wbDecodedPreset == 0) return null;
+        final int curPreset = Math.max(0, Math.min(6, wbPreset));
+        final float[] cur = curPreset == 0
+                ? new float[]{1f, 1f, 1f}
+                : wbGainForKelvin(curPreset == 6 ? wbKelvin : WB_KELVIN[curPreset],
+                        curPreset == 6 ? wbTint : 0f);
+        if (cur == null) return null;
+        if (isRawFile && !isFotuStock(filmStock) && wbDecodedPreset != 0) {
+            final int basePreset = Math.max(0, Math.min(6, wbDecodedPreset));
+            final float[] base = wbGainForKelvin(
+                    basePreset == 6 ? wbDecodedKelvin : WB_KELVIN[basePreset],
+                    basePreset == 6 ? wbDecodedTint : 0f);
+            if (base != null) {
+                return new float[]{
+                        Math.max(0.15f, Math.min(6f, cur[0] / Math.max(0.05f, base[0]))),
+                        Math.max(0.15f, Math.min(6f, cur[1] / Math.max(0.05f, base[1]))),
+                        Math.max(0.15f, Math.min(6f, cur[2] / Math.max(0.05f, base[2])))
+                };
+            }
         }
+        return cur;
+    }
 
-        void setOnChanged(Runnable r) { onChanged = r; }
+    private LrOpticsPreview.Params snapshotOpticsParams() {
+        final LrOpticsPreview.Params p = new LrOpticsPreview.Params();
+        p.cameraEv = cameraEv;
+        p.wbGain = relativeWbGainForPreview();
+        p.exposure = viewExposure;
+        p.contrast = viewContrast;
+        p.highlights = viewHighlights;
+        p.shadows = viewShadows;
+        p.whites = viewWhite;
+        p.blacks = viewBlack;
+        p.brightness = viewBrightness;
+        p.temperature = viewTemperature;
+        p.tint = viewTint;
+        p.vibrance = viewVibrance;
+        p.saturation = viewSaturation;
+        p.vignette = viewVignette;
+        p.sharpen = viewSharpen;
+        p.texture = viewTexture;
+        System.arraycopy(cbHue, 0, p.cbHue, 0, 4);
+        System.arraycopy(cbSat, 0, p.cbSat, 0, 4);
+        System.arraycopy(cbLum, 0, p.cbLum, 0, 4);
+        System.arraycopy(hslHue, 0, p.hslHue, 0, 8);
+        System.arraycopy(hslSat, 0, p.hslSat, 0, 8);
+        System.arraycopy(hslLum, 0, p.hslLum, 0, 8);
+        p.setCurves(curvePoints);
+        p.spotOn = spotOn;
+        p.spotX = spotX;
+        p.spotY = spotY;
+        p.spotR = spotR;
+        p.spotEv = spotEv;
+        return p;
+    }
 
-        private void changed() {
-            invalidate();
-            if (onChanged != null) onChanged.run();
+    private void requestOpticsDraftPreview(boolean dragging) {
+        if (!uiReady || appPaused || beforeBitmap == null || beforeBitmap.isRecycled()) return;
+        opticsDraftDragging = dragging;
+        if (opticsDraftThread == null) {
+            opticsDraftThread = new Thread(this::opticsDraftLoop, "optics-draft-preview");
+            opticsDraftThread.setDaemon(true);
+            opticsDraftThread.start();
         }
-
-        void setBitmap(Bitmap bm) {
-            if (bm == null || bm.getWidth() < 8 || bm.getHeight() < 8) { applyBins(null); return; }
-            // A fixed sample budget. 40 000 samples resolve 256 bins as well
-            // as 3 M do; walking a full 12 MP bitmap would cost 48 MB and
-            // stall the UI thread the moment a render finishes.
-            final double step = Math.max(1.0,
-                    Math.sqrt((double) bm.getWidth() * bm.getHeight() / 40000.0));
-            final int w = Math.max(8, (int) Math.round(bm.getWidth() / step));
-            final int h = Math.max(8, (int) Math.round(bm.getHeight() / step));
-            final Bitmap small = (w == bm.getWidth() && h == bm.getHeight())
-                    ? bm : Bitmap.createScaledBitmap(bm, w, h, true);
-            final int[] px = new int[w * h];
-            small.getPixels(px, 0, w, 0, 0, w, h);
-            if (small != bm) small.recycle();
-            applyBins(computeBins(px, w, h));
+        opticsDraftWanted = true;
+        synchronized (opticsDraftLock) {
+            opticsDraftLock.notifyAll();
         }
+    }
 
-        /**
-         * The same bins from a frame's ARGB array, with a strided sample and no
-         * Bitmap in between.
-         *
-         * <p>The floating histogram only moved when a full 2048 render finished,
-         * so dragging a slider left both it and the curve page's backdrop frozen
-         * on the previous picture -- "两个直方图都不能实时预览". A live frame
-         * already holds its pixels (`copyArgbRange` wrote them), so counting them
-         * directly is a few hundred microseconds instead of a scaled bitmap.
-         *
-         * <p>Returns `{samples, clipLo, clipHi, r[256], g[256], b[256], y[256]}`;
-         * null when there is nothing to count. Static and allocation-light so the
-         * render thread can call it without touching a View.
-         */
-        static int[] computeBins(int[] px, int w, int h) {
-            if (px == null || w < 8 || h < 8 || px.length < w * h) return null;
-            final int[] out = new int[3 + 4 * 256];
-            final int stride = Math.max(1,
-                    (int) Math.round(Math.sqrt((double) w * h / 40000.0)));
-            int n = 0, lo = 0, hi = 0;
-            for (int yy = 0; yy < h; yy += stride) {
-                final int row = yy * w;
-                for (int xx = 0; xx < w; xx += stride) {
-                    final int p = px[row + xx];
-                    final int ri = (p >> 16) & 255, gi = (p >> 8) & 255, bi = p & 255;
-                    ++out[3 + ri];
-                    ++out[3 + 256 + gi];
-                    ++out[3 + 512 + bi];
-                    ++out[3 + 768 + Math.max(0, Math.min(255,
-                            (ri * 2126 + gi * 7152 + bi * 722) / 10000))];
-                    if (ri == 0 || gi == 0 || bi == 0) ++lo;
-                    if (ri == 255 || gi == 255 || bi == 255) ++hi;
-                    ++n;
+    private void opticsDraftLoop() {
+        while (true) {
+            synchronized (opticsDraftLock) {
+                while (!opticsDraftWanted) {
+                    try { opticsDraftLock.wait(); } catch (InterruptedException e) { return; }
                 }
             }
-            out[0] = Math.max(1, n);
-            out[1] = lo;
-            out[2] = hi;
-            return out;
+            opticsDraftWanted = false;
+            final boolean drag = opticsDraftDragging;
+            final Bitmap src = beforeBitmap;
+            if (!uiReady || appPaused || src == null || src.isRecycled()) continue;
+
+            final int gen = opticsDraftGen.get();
+            final int epoch = renderEpoch;
+            final int frame = currentFrame;
+            final LrOpticsPreview.Params params = snapshotOpticsParams();
+
+            if (params.isNeutral()) {
+                runOnUiThread(() -> {
+                    if (!uiReady || gen != opticsDraftGen.get() || epoch != renderEpoch
+                            || frame != currentFrame || compare == null) {
+                        return;
+                    }
+                    opticsDraftShowing = true;
+                    compare.setVisibility(View.VISIBLE);
+                    if (emptyState != null) emptyState.setVisibility(View.GONE);
+                    if (rawState != null) rawState.setVisibility(View.GONE);
+                    compare.setAfter(null);
+                    compare.setStandIn(true);
+                    if (histogram != null && beforeBitmap != null && !beforeBitmap.isRecycled()) {
+                        histogram.setBitmap(beforeBitmap);
+                    }
+                    if (statusText != null) {
+                        statusText.setText(filmStock == null
+                                ? "原图实时调光 · 未选胶片"
+                                : "原图实时调光 · 点「渲染胶片」合成");
+                    }
+                    refreshComparePill();
+                });
+                continue;
+            }
+
+            final boolean wantHist = histogram != null
+                    && (!drag || (++opticsHistCounter % 3) == 0);
+            int[] histBuf = null;
+            if (wantHist) {
+                final int maxEdge = drag ? LrOpticsPreview.DRAG_MAX_EDGE : LrOpticsPreview.SETTLED_MAX_EDGE;
+                final int needLen = maxEdge * maxEdge;
+                if (opticsHistScratch == null || opticsHistScratch.length < needLen) {
+                    opticsHistScratch = new int[needLen];
+                }
+                histBuf = opticsHistScratch;
+            }
+
+            final Bitmap out = opticsPreview.render(src, params, drag, histBuf);
+            if (out == null || out.isRecycled()) continue;
+            final int[] bins = (wantHist && histBuf != null)
+                    ? HistogramView.computeBins(histBuf, out.getWidth(), out.getHeight())
+                    : null;
+
+            runOnUiThread(() -> {
+                if (!uiReady || gen != opticsDraftGen.get() || epoch != renderEpoch
+                        || frame != currentFrame || compare == null || out.isRecycled()) {
+                    return;
+                }
+                opticsDraftShowing = true;
+                showingOriginal = false;
+                compare.setStandIn(false);
+                compare.setVisibility(View.VISIBLE);
+                if (emptyState != null) emptyState.setVisibility(View.GONE);
+                if (rawState != null) rawState.setVisibility(View.GONE);
+                if (drag) compare.setAfterLive(out);
+                else compare.setAfter(out);
+                if (bins != null && histogram != null) histogram.applyBins(bins);
+                if (statusText != null) {
+                    statusText.setText(filmStock == null
+                            ? "原图实时调光 · 未选胶片"
+                            : "原图实时调光 · 点「渲染胶片」合成");
+                }
+                refreshComparePill();
+                if (lrFilmBrowser != null) lrFilmBrowser.syncHeaderAndStrength();
+            });
+        }
+    }
+
+    private void refreshOpticsModeBar() {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) return;
+        if (opticsModeBar == null || opticsModeChip == null || opticsApplyBtn == null) return;
+        if (dragRow != null) return;
+        final boolean hasPhoto = beforeBitmap != null && !beforeBitmap.isRecycled();
+        opticsModeBar.setVisibility(hasPhoto ? View.VISIBLE : View.GONE);
+        if (!hasPhoto) return;
+
+        opticsModeBar.setBackground(LrTheme.roundRectStroke(
+                LrTheme.BG_CARD_GLASS, LrTheme.BORDER, Math.max(1, dp(1)), dp(10)));
+
+        final boolean noFilm = filmStock == null;
+        final boolean activeDraft = noFilm || opticsSourceMode;
+        opticsModeChip.setText(activeDraft ? "⚡ 原图快调" : "成片直调");
+        opticsModeChip.setTextColor(activeDraft ? LrTheme.ACCENT_LIGHT : LrTheme.TEXT_SECONDARY);
+        opticsModeChip.setBackground(LrTheme.rippleRoundRectStroke(
+                activeDraft ? LrTheme.ACCENT_DIM : LrTheme.BG_SHEET_GLASS,
+                activeDraft ? LrTheme.ACCENT : LrTheme.BORDER,
+                Math.max(1, dp(1)), LrTheme.RIPPLE, dp(12)));
+        opticsModeChip.setEnabled(!noFilm);
+        opticsModeChip.setAlpha(noFilm ? 0.88f : 1f);
+
+        if (opticsModeHint != null) {
+            if (noFilm) {
+                opticsModeHint.setText("无胶片 · 原图实时调光");
+            } else if (opticsDirty) {
+                opticsModeHint.setText("已微调 · 点右侧合成胶片");
+            } else if (opticsDraftShowing) {
+                opticsModeHint.setText("原图快调预览中 · 点右侧合成");
+            } else if (opticsSourceMode) {
+                opticsModeHint.setText("已显示成片 · 拖动继续快调");
+            } else {
+                opticsModeHint.setText("直接调胶片成片");
+            }
         }
 
-        /** Install a bin set produced by `computeBins` (UI thread). */
-        void applyBins(int[] packed) {
-            java.util.Arrays.fill(r, 0);
-            java.util.Arrays.fill(g, 0);
-            java.util.Arrays.fill(b, 0);
-            java.util.Arrays.fill(y, 0);
-            clipLo = 0;
-            clipHi = 0;
-            samples = 1;
-            if (packed == null || packed.length < 3 + 4 * 256) { changed(); return; }
-            samples = Math.max(1, packed[0]);
-            clipLo = packed[1];
-            clipHi = packed[2];
-            System.arraycopy(packed, 3, r, 0, 256);
-            System.arraycopy(packed, 259, g, 0, 256);
-            System.arraycopy(packed, 515, b, 0, 256);
-            System.arraycopy(packed, 771, y, 0, 256);
-            smooth(r, rs);
-            smooth(g, gs);
-            smooth(b, bs);
-            smooth(y, ys);
-            changed();
+        final boolean showApply = !noFilm && (opticsSourceMode || opticsDirty);
+        opticsApplyBtn.setVisibility(showApply ? View.VISIBLE : View.GONE);
+        if (showApply) {
+            final boolean needSynth = opticsDirty || opticsDraftShowing || showingOriginal
+                    || lastRenderedBitmap == null || lastRenderedBitmap.isRecycled();
+            opticsApplyBtn.setText(needSynth ? "渲染胶片" : "已合成");
+            opticsApplyBtn.setBackground(LrTheme.rippleRoundRectStroke(
+                    needSynth ? LrTheme.ACCENT : LrTheme.BG_SHEET_GLASS,
+                    needSynth ? LrTheme.ACCENT : LrTheme.BORDER,
+                    Math.max(1, dp(1)), LrTheme.RIPPLE, dp(12)));
+            opticsApplyBtn.setTextColor(needSynth ? 0xFFFFFFFF : LrTheme.TEXT_SECONDARY);
+            opticsApplyBtn.setAlpha(needSynth ? 1f : 0.75f);
         }
+    }
 
-        /** 1-2-1: a one-bin spike becomes a peak several columns wide. */
-        private static void smooth(int[] in, int[] out) {
-            out[0] = (in[0] * 3 + in[1]) / 4;
-            for (int i = 1; i < 255; ++i) out[i] = (in[i - 1] + in[i] * 2 + in[i + 1]) / 4;
-            out[255] = (in[255] * 3 + in[254]) / 4;
+    private void enterOpticsDraftView() {
+        if (!uiReady || !opticsSourceMode || beforeBitmap == null || beforeBitmap.isRecycled()) {
+            refreshOpticsModeBar();
+            return;
         }
+        requestOpticsDraftPreview(false);
+        refreshOpticsModeBar();
+    }
 
-        @Override protected void onDraw(android.graphics.Canvas c) {
-            final int w = getWidth(), h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            final float d = getResources().getDisplayMetrics().density;
-
-            // A plate of its own, rather than a flat 30% wash: over a white
-            // sky the traces used to disappear into the photograph.
-            box.set(0, 0, w, h);
-            plate.reset();
-            plate.addRoundRect(box, 3f * d, 3f * d, android.graphics.Path.Direction.CW);
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            paint.setColor(0xB3000000);
-            c.drawPath(plate, paint);
-
-            c.save();
-            c.clipPath(plate);
-
-            paint.setStyle(android.graphics.Paint.Style.STROKE);
-            paint.setStrokeWidth(1f);
-            paint.setColor(0x1FFFFFFF);
-            for (int i = 1; i < 4; ++i) {
-                final float x = w * i / 4f;
-                c.drawLine(x, 0, x, h, paint);
-            }
-            paint.setColor(0x14FFFFFF);
-            c.drawLine(0, h * 0.5f, w, h * 0.5f, paint);
-
-            if (screenBlend) paint.setBlendMode(android.graphics.BlendMode.SCREEN);
-            drawChannel(c, rs, 0xFFFF5A4E, w, h);
-            drawChannel(c, gs, 0xFF47D97A, w, h);
-            drawChannel(c, bs, 0xFF4E9BFF, w, h);
-            if (screenBlend) paint.setBlendMode(android.graphics.BlendMode.SRC_OVER);
-
-            // The corner markers both good editors have. Filled = at least one
-            // channel is losing samples at that end.
-            final float m = 3.4f * d;
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            if (clipLo > CLIP_SHARE * samples) {
-                paint.setColor(0xF2FFFFFF);
-                path.reset();
-                path.moveTo(0, h);
-                path.lineTo(m * 1.7f, h);
-                path.lineTo(0, h - m);
-                path.close();
-                c.drawPath(path, paint);
-            }
-            if (clipHi > CLIP_SHARE * samples) {
-                paint.setColor(0xF2FFFFFF);
-                path.reset();
-                path.moveTo(w, h);
-                path.lineTo(w - m * 1.7f, h);
-                path.lineTo(w, h - m);
-                path.close();
-                c.drawPath(path, paint);
-            }
-            c.restore();
-
-            paint.setStyle(android.graphics.Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, 0.6f * d));
-            paint.setColor(0x38FFFFFF);
-            c.drawPath(plate, paint);
+    private void leaveOpticsDraftIfNeeded() {
+        if (opticsDirty) {
+            flushOpticsToFilm(false);
+            return;
         }
-
-        private void drawChannel(android.graphics.Canvas c, int[] bins, int color, int w, int h) {
-            final int[] heights = new int[w];
-            int max = 1;
-            for (int x = 0; x < w; ++x) {
-                final int a = x * 256 / w, e = Math.max(a + 1, (x + 1) * 256 / w);
-                int v = 0;
-                for (int i = a; i < e && i < 256; ++i) v = Math.max(v, bins[i]);
-                heights[x] = v;
-                if (v > max) max = v;
+        if (opticsDraftShowing) {
+            opticsDraftGen.incrementAndGet();
+            opticsDraftWanted = false;
+            opticsDraftShowing = false;
+            if (filmStock != null && !showingOriginal && lastRenderedBitmap != null
+                    && !lastRenderedBitmap.isRecycled() && compare != null) {
+                compare.setAfter(lastRenderedBitmap);
+                setOriginalVisual(false);
+                if (histogram != null) histogram.setBitmap(lastRenderedBitmap);
             }
-            // Normalise on the tall columns, with a ceiling of 1.5x the 97th
-            // percentile: a lone spike can reach the top, but it cannot press
-            // the other 255 bins into the bottom pixel row.
-            final int[] sorted = heights.clone();
-            java.util.Arrays.sort(sorted);
-            final int cut = sorted[Math.min(sorted.length - 1, (int) (sorted.length * 0.97f))];
-            // Floor of max/8 as well: if the 97th percentile lands on an empty
-            // column (a synthetic or almost-empty channel), normalising on it
-            // would clamp every column to the top and draw a solid block.
-            final int norm = Math.max(Math.max(1, max / 8),
-                    Math.min(max, Math.max(1, cut) * 3 / 2));
-
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            paint.setColor(color);
-            path.reset();
-            path.moveTo(0, h);
-            for (int x = 0; x < w; ++x) {
-                final float t = Math.min(1f, heights[x] / (float) norm);
-                path.lineTo(x, h - t * (h - 2f));
-            }
-            path.lineTo(w, h);
-            path.close();
-            c.drawPath(path, paint);
-
-            // A crisp edge on the trace: without it three translucent fills
-            // read as fog rather than as three curves.
-            paint.setStyle(android.graphics.Paint.Style.STROKE);
-            paint.setStrokeWidth(1f);
-            paint.setColor(color);
-            path.reset();
-            for (int x = 0; x < w; ++x) {
-                final float t = Math.min(1f, heights[x] / (float) norm);
-                final float y = h - t * (h - 2f);
-                if (x == 0) path.moveTo(x, y); else path.lineTo(x, y);
-            }
-            c.drawPath(path, paint);
         }
+        refreshOpticsModeBar();
+    }
+
+    private void flushOpticsToFilm() {
+        flushOpticsToFilm(false);
+    }
+
+    private void flushOpticsToFilm(boolean fromButton) {
+        opticsDraftGen.incrementAndGet();
+        opticsDraftWanted = false;
+        opticsDraftShowing = false;
+        opticsDirty = false;
+        final boolean needWb = opticsWbDirty;
+        opticsWbDirty = false;
+        refreshOpticsModeBar();
+        pushViewAdjust();
+        pushViewCurves();
+        if (filmStock == null) {
+            if (fromButton) showInAppToast("请先在「胶片」页选择一款胶片");
+            requestOpticsDraftPreview(false);
+            return;
+        }
+        if (needWb && isRawFile && rawFilePath != null && !isFotuStock(filmStock)) {
+            showingOriginal = false;
+            setOriginalVisual(false);
+            redecodeWithWhiteBalance();
+            return;
+        }
+        showingOriginal = false;
+        setOriginalVisual(false);
+        commitOpticsToFilmEngine(fromButton);
+    }
+
+    private void attachOpticsHeaderTo(LinearLayout targetPage, int index) {
+        if (opticsModeBar == null || targetPage == null) return;
+        final android.view.ViewParent parent = opticsModeBar.getParent();
+        if (parent == targetPage) return;
+        if (parent instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) parent).removeView(opticsModeBar);
+        }
+        final LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, -2);
+        barLp.topMargin = dp(8);
+        barLp.bottomMargin = dp(10);
+        targetPage.addView(opticsModeBar, Math.max(0, Math.min(index, targetPage.getChildCount())), barLp);
     }
 
     private LinearLayout buildViewPanel() {
         final LinearLayout panel = new LinearLayout(this);
         viewRoot = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(sectionHead("OPTICS / 光学调整", this::resetViewPanel),
-                new LinearLayout.LayoutParams(-1, dp(38)));
-        // **Say why, instead of letting a live page do nothing.**
-        //
-        // The optics layer is applied to the engine's *output* -- `grade_result`
-        // on export, `copyArgbRange` on the canvas -- so with no film there is
-        // nothing for it to sit on: the sliders moved and the picture did not.
-        // A dead page with no explanation is what made a user ask for a "no
-        // film mode"; he read the silence as a missing feature. This line is the
-        // cheap half of that answer.
-        viewLockNote = label("选一张胶片后可用 · 只有「效果 → 发光」不需要胶片",
+
+        opticsModeBar = new LinearLayout(this);
+        opticsModeBar.setOrientation(LinearLayout.HORIZONTAL);
+        opticsModeBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        opticsModeBar.setPadding(dp(8), dp(4), dp(8), dp(4));
+        opticsModeBar.setBackground(LrTheme.roundRectStroke(
+                LrTheme.BG_CARD_GLASS, LrTheme.BORDER, Math.max(1, dp(1)), dp(10)));
+
+        opticsModeChip = label("⚡ 原图快调", 9.5f, LrTheme.ACCENT_LIGHT, tfHan);
+        weight(opticsModeChip, 500);
+        opticsModeChip.setPadding(dp(9), dp(4), dp(9), dp(4));
+        opticsModeChip.setOnClickListener(v -> {
+            if (filmStock == null) {
+                showInAppToast("选一张胶片后可切换成片直调");
+                return;
+            }
+            LrTheme.tick(v);
+            opticsSourceMode = !opticsSourceMode;
+            getSharedPreferences("ui", MODE_PRIVATE).edit()
+                    .putBoolean("optics_source_mode", opticsSourceMode).apply();
+            if (opticsSourceMode) enterOpticsDraftView();
+            else leaveOpticsDraftIfNeeded();
+        });
+        LrAnim.attachPressFeedback(opticsModeChip);
+        opticsModeBar.addView(opticsModeChip, new LinearLayout.LayoutParams(-2, -2));
+
+        opticsModeHint = label("零延迟调好再渲染", 8.5f, LrTheme.TEXT_SECONDARY, tfHan);
+        opticsModeHint.setSingleLine(true);
+        opticsModeHint.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        opticsModeHint.setPadding(dp(7), 0, dp(5), 0);
+        opticsModeBar.addView(opticsModeHint, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        opticsApplyBtn = label("渲染胶片", 9.5f, 0xFFFFFFFF, tfHan);
+        weight(opticsApplyBtn, 500);
+        opticsApplyBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        opticsApplyBtn.setOnClickListener(v -> {
+            LrTheme.tick(v);
+            flushOpticsToFilm(true);
+        });
+        LrAnim.attachPressFeedback(opticsApplyBtn);
+        opticsModeBar.addView(opticsApplyBtn, new LinearLayout.LayoutParams(-2, -2));
+
+        final TextView opticsResetBtn = label("重置", 9f, LrTheme.TEXT_SECONDARY, tfHan);
+        opticsResetBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
+        opticsResetBtn.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, dp(8)));
+        opticsResetBtn.setOnClickListener(v -> {
+            LrTheme.tick(v);
+            resetViewPanel();
+        });
+        LrAnim.attachPressFeedback(opticsResetBtn);
+        final LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
+        rlp.leftMargin = dp(4);
+        opticsModeBar.addView(opticsResetBtn, rlp);
+
+        refreshOpticsModeBar();
+
+        viewLockNote = label("先导入一张照片",
                 8.5f, UI_MUTED, tfHan);
-        viewLockNote.setPadding(dp(2), dp(4), dp(2), dp(8));
+        viewLockNote.setPadding(dp(2), dp(8), dp(2), dp(8));
         panel.addView(viewLockNote, new LinearLayout.LayoutParams(-1, -2));
 
         // The six sub-pages live in the strip above the tool bar now.
@@ -21436,6 +21044,7 @@ public class MainActivity extends Activity {
         buildCurvesPage(viewPages[4]);
         buildGradingPage(viewPages[5]);
         buildHslPage(viewPages[6]);
+        attachOpticsHeaderTo(viewPages[0], 0);
 
         for (int i = 0; i < curvePoints.length; ++i) {
             curvePoints[i] = new java.util.ArrayList<>();
@@ -21476,6 +21085,7 @@ public class MainActivity extends Activity {
         // out first, the page is only its title, its channels and its hint --
         // and the panel folds down to exactly that.
         if (k == 4) openCurveStage();
+        if (k == 5 || k == 6) attachOpticsHeaderTo(viewPages[k], 1);
         toolPage = k;
         for (int i = 0; i < viewPages.length; ++i) {
             if (viewPages[i] != null) viewPages[i].setVisibility(i == k ? View.VISIBLE : View.GONE);
@@ -21617,7 +21227,12 @@ public class MainActivity extends Activity {
 
     private void showViewPage(int page) {
         if (page < 0 || page >= VIEW_PAGE_NAMES.length) page = 0;
+        final boolean changed = viewPage != page;
         toolPage = -1;
+        attachOpticsHeaderTo(viewPages[page], 0);
+        if (changed && viewScrolls[page] != null) {
+            viewScrolls[page].scrollTo(0, 0);
+        }
         // The sub-page being left: its height is where the block grows from, so
         // 亮度 -> 颜色 does not resize the photograph in one step either.
         final int fromH = viewScrolls[viewPage] != null
@@ -21721,9 +21336,42 @@ public class MainActivity extends Activity {
             line.addView(bangFor(() -> hint));
         }
         line.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        final boolean isOpticsRow = (sink == viewRefreshers);
+        final boolean isLocalRow = (sink == localRefreshers);
+        final boolean isCameraEv = "相机曝光".equals(title);
         final TextView value = numberReadout();
         // Tap the number to type one, as Lightroom does.
-        value.setOnClickListener(v -> editNumber(title, lo, hi, get.get(), set));
+        value.setOnClickListener(v -> editNumber(title, lo, hi, get.get(), set, () -> {
+            refreshViewPanel();
+            refreshLocalPanel();
+            if (isOpticsRow && shouldUseOpticsDraft()) {
+                if (redecode) {
+                    wbPreset = 6;
+                    refreshWbChips();
+                    if (isRawFile && !isFotuStock(filmStock)) opticsWbDirty = true;
+                }
+                opticsDirty = true;
+                requestOpticsDraftPreview(false);
+                scheduleUndo();
+                refreshOpticsModeBar();
+                return;
+            }
+            if (redecode) {
+                wbPreset = 6;
+                redecodeWithWhiteBalance();
+                return;
+            }
+            if ((isOpticsRow && !isCameraEv) || isLocalRow) {
+                commitViewOrRender();
+                return;
+            }
+            applyParams();
+            if (uiReady && session != null) {
+                showingOriginal = false;
+                setOriginalVisual(false);
+                renderImage();
+            }
+        }));
         line.addView(value, new LinearLayout.LayoutParams(dp(60), -2));
         box.addView(line, new LinearLayout.LayoutParams(-1, dp(20)));
 
@@ -21755,9 +21403,25 @@ public class MainActivity extends Activity {
                 : Math.round((def - lo) / (hi - lo) * 1000f), () -> {
             set.accept(def);
             refresh.run();
+            if (isOpticsRow && shouldUseOpticsDraft()) {
+                if (redecode) {
+                    wbPreset = 6;
+                    refreshWbChips();
+                    if (isRawFile && !isFotuStock(filmStock)) opticsWbDirty = true;
+                }
+                opticsDirty = true;
+                requestOpticsDraftPreview(false);
+                scheduleUndo();
+                refreshOpticsModeBar();
+                return;
+            }
             if (redecode) {
                 wbPreset = 6;
                 redecodeWithWhiteBalance();
+                return;
+            }
+            if ((isOpticsRow && !isCameraEv) || isLocalRow) {
+                commitViewOrRender();
                 return;
             }
             // **The UI thread does not send the delta.** `spk_set_params` takes
@@ -21778,16 +21442,22 @@ public class MainActivity extends Activity {
                         : lo + (hi - lo) * progress / 1000f;
                 set.accept(v);
                 value.setText(String.format(java.util.Locale.US, "%.2f", v));
-                // **The thumb being down is the whole point of a slider.**
-                // Drawing only on release made every row feel like a form
-                // field with a delay; the value is already in the field by the
-                // time this returns, so the preview is what the number says.
-                // `redecode` rows are the decode white balance: they close and
-                // re-open the file, which a live frame cannot ride along with.
-                // 第二引擎的白平衡是增益、不重解，所以它这一行拖起来是可以走
-                // 实时预览的；第一引擎的重解行不行（那要重读文件）。
-                if (bar.isDragging() && (!redecode || isFotuStock(filmStock))) {
-                    requestLivePreview();
+                if (bar.isDragging()) {
+                    if (isOpticsRow && shouldUseOpticsDraft()) {
+                        if (redecode) {
+                            wbPreset = 6;
+                            refreshWbChips();
+                            if (isRawFile && !isFotuStock(filmStock)) opticsWbDirty = true;
+                        }
+                        final boolean wasDirty = opticsDirty;
+                        opticsDirty = true;
+                        if (!wasDirty && dragRow == null) refreshOpticsModeBar();
+                        requestOpticsDraftPreview(true);
+                        return;
+                    }
+                    if (!redecode || isFotuStock(filmStock)) {
+                        requestLivePreview();
+                    }
                 } else if (!redecode) {
                     // The value moved but the bar says it is not being dragged:
                     // either the framework drove `setProgress` (a refresh) or
@@ -21798,11 +21468,27 @@ public class MainActivity extends Activity {
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) {
+                if (isOpticsRow && shouldUseOpticsDraft()) {
+                    if (redecode) {
+                        wbPreset = 6;
+                        refreshWbChips();
+                        if (isRawFile && !isFotuStock(filmStock)) opticsWbDirty = true;
+                    }
+                    opticsDirty = true;
+                    requestOpticsDraftPreview(false);
+                    scheduleUndo();
+                    refreshOpticsModeBar();
+                    return;
+                }
                 if (redecode) {
                     // The file is about to be read again; rendering the old one
                     // first would only queue behind the decode.
                     wbPreset = 6;
                     redecodeWithWhiteBalance();
+                    return;
+                }
+                if ((isOpticsRow && !isCameraEv) || isLocalRow) {
+                    commitViewOrRender();
                     return;
                 }
                 if (uiReady && session != null) {
@@ -21855,6 +21541,14 @@ public class MainActivity extends Activity {
             chip.setOnClickListener(v -> {
                 wbPreset = preset;
                 refreshWbChips();
+                if (shouldUseOpticsDraft() && (isRawFile || isFotuStock(filmStock))) {
+                    if (isRawFile && !isFotuStock(filmStock)) opticsWbDirty = true;
+                    opticsDirty = true;
+                    requestOpticsDraftPreview(false);
+                    scheduleUndo();
+                    refreshOpticsModeBar();
+                    return;
+                }
                 redecodeWithWhiteBalance();
             });
             final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(58), dp(30));
@@ -21895,13 +21589,15 @@ public class MainActivity extends Activity {
         // from 1.5.1 through 1.6.6a, after an import that came back at 2/255
         // looked like a black rectangle -- but it also hides the picture's own
         // exposure, and it ran 2.54 EV above Lightroom on the reference DNG.
-        final Square levelMark = new Square(this, UI_BLUE, uiToggleOff());
-        toggleCell(toneGrid, "原图提亮", "自动", levelMark, () -> rawAutoBright, on -> {
-            rawAutoBright = on;
-            getSharedPreferences("ui", MODE_PRIVATE).edit()
-                    .putBoolean("raw_auto_bright", on).apply();
-            refreshOriginalView();
-        });
+        if (ENABLE_AUTO_EXPOSURE_UI) {
+            final Square levelMark = new Square(this, UI_BLUE, uiToggleOff());
+            toggleCell(toneGrid, "原图提亮", "自动", levelMark, () -> rawAutoBright, on -> {
+                rawAutoBright = on;
+                getSharedPreferences("ui", MODE_PRIVATE).edit()
+                        .putBoolean("raw_auto_bright", on).apply();
+                refreshOriginalView();
+            });
+        }
         // **15 dp of air under the four cards.** The first slider's title was
         // flush against the cards' bottom edge.
         final LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(-1, dp(46));
@@ -22188,7 +21884,15 @@ public class MainActivity extends Activity {
                 case android.view.MotionEvent.ACTION_MOVE: {
                     if (dragZone != cbZone || dragMode == 0) return false;
                     final boolean handled = applyWheelTouch(e, dragMode);
-                    if (handled) requestLivePreview();
+                    if (handled) {
+                        if (shouldUseOpticsDraft()) {
+                            opticsDirty = true;
+                            refreshOpticsModeBar();
+                            requestOpticsDraftPreview(true);
+                        } else {
+                            requestLivePreview();
+                        }
+                    }
                     return handled;
                 }
                 case android.view.MotionEvent.ACTION_UP:
@@ -22199,11 +21903,7 @@ public class MainActivity extends Activity {
                         dragMode = 0;
                         pushViewAdjust();
                         applyParams();
-                        if (uiReady && session != null) {
-                            showingOriginal = false;
-                            setOriginalVisual(false);
-                            renderImage();
-                        }
+                        commitViewOrRender();
                     }
                     return dragZone == -1;
                 }
@@ -22469,6 +22169,8 @@ public class MainActivity extends Activity {
         refreshWbChips();
         refreshHueOwnMark();
         refreshCbReadout();
+        refreshOpticsModeBar();
+        refreshSubBarModifiedDots();
         if (wbDecodeBox != null) {
             // **第二引擎也能用这一页。** 它的白平衡是 `config[450..452]` 的三通道
             // 增益，乘在解码结果上，不需要重读文件 —— 所以 RAW 和 JPEG 都行。只有
@@ -22545,13 +22247,24 @@ public class MainActivity extends Activity {
         refreshViewPanel();
         pushViewAdjust();
         pushViewCurves();
+        if (shouldUseOpticsDraft()) {
+            if (wbReset && isRawFile && !isFotuStock(filmStock)) {
+                opticsWbDirty = (wbDecodedPreset != 0 || Math.abs(wbDecodedKelvin - 5500f) > 0.5f
+                        || Math.abs(wbDecodedTint) > 0.5f);
+            }
+            opticsDirty = (filmStock != null);
+            requestOpticsDraftPreview(false);
+            scheduleUndo();
+            refreshOpticsModeBar();
+            return;
+        }
         if (wbReset && isRawFile && rawFilePath != null) {
             // 重解码那条路自己会 `applyParams(); renderImage();`，而且先渲染旧
             // 会话只会排在几秒的解码后面 —— 所以这里不要再渲染一次。
             redecodeWithWhiteBalance();
             return;
         }
-        if (session != null) { applyParams(); renderImage(); }
+        if (session != null) { applyParams(); commitViewOrRender(); }
     }
 
     /** 白平衡 chip 的选中态：每一条会改 `wbPreset` 的路径都要来这一趟。 */
@@ -22696,10 +22409,19 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (src != null) {
                         beforeBitmap = src;
+                        opticsPreview.clearCache();
                         if (compare != null) compare.setBefore(src);
                     }
+                    syncDecodedWbFromCurrent();
                     applyParams();
-                    renderImage();
+                    if (filmStock != null) {
+                        showingOriginal = false;
+                        setOriginalVisual(false);
+                        renderImage();
+                    } else if (shouldUseOpticsDraft()) {
+                        requestOpticsDraftPreview(false);
+                        refreshOpticsModeBar();
+                    }
                     if (wbPending) { wbPending = false; redecodeWithWhiteBalance(); }
                 });
             } catch (Throwable t) {
@@ -22788,12 +22510,16 @@ public class MainActivity extends Activity {
          */
         private void commitCurve() {
             pushViewCurves();
-            if (!uiReady || filmStock == null) return;
-            showingOriginal = false;
-            setOriginalVisual(false);
-            if (isFotuStock(filmStock)) { renderFotu(); return; }
-            if (session == null) return;
-            renderImage();
+            if (!uiReady) return;
+            if (shouldUseOpticsDraft()) {
+                opticsDirty = true;
+                requestOpticsDraftPreview(false);
+                scheduleUndo();
+                refreshOpticsModeBar();
+                return;
+            }
+            if (filmStock == null) return;
+            commitViewOrRender();
         }
 
         private android.graphics.PointF toScreen(float x, float y) {
@@ -23025,9 +22751,16 @@ public class MainActivity extends Activity {
                     pts.get(dragging)[0] = Math.max(lo, Math.min(hi, q[0]));
                     pts.get(dragging)[1] = q[1];
                     invalidate();
-                    // `advance`-free: the curve is already in `pts`, and
-                    // `applyParams` pushes it from there.
-                    requestLivePreview();
+                    if (shouldUseOpticsDraft()) {
+                        final boolean wasDirty = opticsDirty;
+                        opticsDirty = true;
+                        if (!wasDirty && dragRow == null) refreshOpticsModeBar();
+                        requestOpticsDraftPreview(true);
+                    } else {
+                        // `advance`-free: the curve is already in `pts`, and
+                        // `applyParams` pushes it from there.
+                        requestLivePreview();
+                    }
                     return true;
                 }
                 case android.view.MotionEvent.ACTION_UP:
@@ -23304,8 +23037,7 @@ public class MainActivity extends Activity {
                                 + "因为这里减的是成片本身，不是染料",
                         0f, 1f, filmStrength, 0.01f, v -> {
                             filmStrength = v;
-                            applyStrengthToCanvas();
-                            schedulePersist();
+                            if (lrFilmBrowser != null) lrFilmBrowser.syncStrengthReadout(v);
                         }, 1f);
                 printRow("放大曝光 越右越暗");
                 printRow("高光保护");
@@ -23808,10 +23540,8 @@ public class MainActivity extends Activity {
             if (spotMark != null) spotMark.setLit(spotOn);
             refreshLocalPanel();
             applyParams();
-            if (uiReady && session != null) {
-                showingOriginal = false;
-                setOriginalVisual(false);
-                renderImage();
+            if (uiReady && (session != null || beforeBitmap != null)) {
+                commitViewOrRender();
             }
         }), new LinearLayout.LayoutParams(-1, dp(42)));
 
@@ -23847,11 +23577,8 @@ public class MainActivity extends Activity {
                 if (spotMark != null) spotMark.setLit(true);
                 refreshLocalPanel();
                 applyParams();
-                scheduleUndo();
-                if (uiReady && session != null) {
-                    showingOriginal = false;
-                    setOriginalVisual(false);
-                    renderImage();
+                if (uiReady && (session != null || beforeBitmap != null)) {
+                    commitViewOrRender();
                 }
             });
             LrAnim.attachPressFeedback(chip);
@@ -23894,10 +23621,8 @@ public class MainActivity extends Activity {
         if (spotMark != null) spotMark.setLit(false);
         refreshLocalPanel();
         applyParams();
-        if (uiReady && session != null) {
-            showingOriginal = false;
-            setOriginalVisual(false);
-            renderImage();
+        if (uiReady && (session != null || beforeBitmap != null)) {
+            commitViewOrRender();
         }
     }
 
@@ -23960,6 +23685,13 @@ public class MainActivity extends Activity {
                 v.setEnabled(true);
                 v.setClickable(v != previewFoot);
             }
+        }
+        if (histogram != null && histogramOn) {
+            histogram.animate().cancel();
+            histogram.animate().alpha(on ? 0f : 0.92f).setDuration(ms)
+                    .setInterpolator(xfEase()).start();
+            histogram.setEnabled(!on);
+            histogram.setClickable(!on);
         }
         syncCanvasOverflow();
         if (compare != null) compare.setComposeInset(on);
@@ -24123,22 +23855,35 @@ public class MainActivity extends Activity {
         composeBody.addView(footRow, new LinearLayout.LayoutParams(-1, dp(38)));
     }
 
-    private android.graphics.drawable.GradientDrawable comparePillBg(boolean on) {
-        return LrTheme.oval(
-                on ? LrTheme.ACCENT : LrTheme.PILL_DARK,
-                on ? LrTheme.ACCENT_LIGHT : LrTheme.PILL_STROKE,
-                Math.max(1, dp(1)));
+    private android.graphics.drawable.Drawable comparePillBg(boolean showingOrig) {
+        return LrTheme.rippleRoundRectStroke(
+                showingOrig ? LrTheme.ACCENT : LrTheme.BG_BAR_GLASS,
+                showingOrig ? LrTheme.ACCENT_LIGHT : LrTheme.PILL_STROKE,
+                Math.max(1, dp(1)),
+                LrTheme.RIPPLE,
+                dp(16));
+    }
+
+    private boolean canToggleOriginal() {
+        if (compare == null || beforeBitmap == null || beforeBitmap.isRecycled()) return false;
+        if (lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled()) return true;
+        if (filmStock != null) return true;
+        return opticsDraftShowing && !snapshotOpticsParams().isNeutral();
     }
 
     /** Shown only when there is something to compare against. */
     private void refreshComparePill() {
         if (comparePill == null) return;
-        final boolean can = compare != null && lastRenderedBitmap != null;
+        final boolean can = canToggleOriginal();
         comparePill.setVisibility(can ? View.VISIBLE : View.GONE);
-        if (!can && compare != null && compare.isSplitMode()) compare.setSplitMode(false);
-        final boolean on = compare != null && compare.isSplitMode();
-        comparePill.setTextColor(0xFFFFFFFF);
-        comparePill.setBackground(comparePillBg(on));
+        if (compare != null && compare.isSplitMode()) compare.setSplitMode(false);
+        final boolean orig = showingOriginal;
+        comparePill.setText(orig ? (filmStock != null ? "恢复胶片" : "恢复效果") : "看原图");
+        comparePill.setTextColor(orig ? 0xFFFFFFFF : LrTheme.TEXT_PRIMARY);
+        comparePill.setBackground(comparePillBg(orig));
+        if (histogram != null && histogram.getCorner() == HistogramView.CORNER_BOTTOM_RIGHT) {
+            applyHistogramLayout(false);
+        }
     }
 
     /** The aspect of what the canvas is showing: the file, after any crop
@@ -26112,7 +25857,7 @@ public class MainActivity extends Activity {
     /** The row being dragged, and what the panel looked like before it folded. */
     private View dragRow, dragPage;
     private android.graphics.drawable.Drawable dragPageBackground, dragAppBackground;
-    private android.graphics.drawable.Drawable dragControlsBackground;
+    private android.graphics.drawable.Drawable dragControlsBackground, dragHolderBackground;
     private boolean dragClipLeft, dragClipCanvas, dragClipApp;
     /** The bar under the finger, and every TextView of its row that went
      *  white for the duration. See `beginDragFocus`. */
@@ -26198,6 +25943,24 @@ public class MainActivity extends Activity {
             dragControlsBackground = controls.getBackground();
             controls.setBackground(null);
         }
+        if (panelHolder != null) {
+            dragHolderBackground = panelHolder.getBackground();
+            panelHolder.setBackground(null);
+        }
+        if (!landscapeMode) {
+            if (drawerHandle != null && drawerHandle.getVisibility() == View.VISIBLE) {
+                dragFaded.add(new Object[]{drawerHandle, drawerHandle.getAlpha()});
+                drawerHandle.setAlpha(0f);
+            }
+            if (subBar != null && subBar.getVisibility() == View.VISIBLE) {
+                dragFaded.add(new Object[]{subBar, subBar.getAlpha()});
+                subBar.setAlpha(0f);
+            }
+            if (tabsRoot != null && tabsRoot.getVisibility() == View.VISIBLE) {
+                dragFaded.add(new Object[]{tabsRoot, tabsRoot.getAlpha()});
+                tabsRoot.setAlpha(0f);
+            }
+        }
         if (canvasColumn != null) {
             dragClipCanvas = canvasColumn.getClipChildren();
             canvasColumn.setClipChildren(false);
@@ -26236,12 +25999,13 @@ public class MainActivity extends Activity {
         dragBar = bar;
         bar.light = true;
         bar.invalidate();
+        if (histogram != null) histogram.setDimmed(true);
         // How much room there is between the canvas's own bottom and the row
         // under the finger: that is how far the picture may travel down.
-        final int rowTop = dragRowTop();
-        dragPhotoLift = rowTop > 0
-                ? Math.max(0, rowTop - dp(10) - canvasStage.getHeight()) : 0;
-        setDragPhoto(true);
+        // Keep the photograph rock-steady during slider drag instead of sliding it
+        // downward behind the slider drawer; the drawer chrome itself fades out above.
+        dragPhotoLift = 0;
+        if (dragPhoto != 0f || dragPhotoAnim != null) setDragPhoto(false);
         if (chain.size() > 1) tintRowWhite(chain.get(1));
         dragPage = page;
     }
@@ -26347,13 +26111,17 @@ public class MainActivity extends Activity {
             ((android.view.ViewGroup) editorRoot).setClipChildren(dragClipApp);
         }
         if (controls != null) {
-            if (dragControlsBackground != null) controls.setBackground(dragControlsBackground);
-            else controls.setBackgroundColor(UI_PAPER);
+            controls.setBackground(dragControlsBackground);
         }
         dragControlsBackground = null;
+        if (panelHolder != null) {
+            if (dragHolderBackground != null) panelHolder.setBackground(dragHolderBackground);
+            else panelHolder.setBackgroundColor(landscapeMode ? LrTheme.BG_BAR : LrTheme.BG_SHEET_GLASS);
+        }
+        dragHolderBackground = null;
         if (editorRoot != null) {
             if (dragAppBackground != null) editorRoot.setBackground(dragAppBackground);
-            else editorRoot.setBackgroundColor(UI_PAPER);
+            else editorRoot.setBackgroundColor(UI_STAGE);
         }
         dragAppBackground = null;
         for (Object[] e : dragTinted) {
@@ -26365,11 +26133,13 @@ public class MainActivity extends Activity {
             dragBar.invalidate();
             dragBar = null;
         }
+        if (histogram != null) histogram.setDimmed(false);
         if (sourceBar != null) {
             sourceBar.animate().cancel();
             sourceBar.animate().alpha(1f).setDuration(180).start();
         }
         setDragPhoto(false);
+        if (activeTabIndex == 2) refreshOpticsModeBar();
     }
 
     private LinearLayout.LayoutParams cardLp() {
@@ -27404,90 +27174,6 @@ public class MainActivity extends Activity {
         return scroll;
     }
 
-    private static final class CappedScroll extends ScrollView {
-        private int cap;
-
-        /** The most this box will ever ask for, in px. */
-        int cap() { return cap; }
-
-        /**
-         * **Off while the panel is transparent.**
-         *
-         * <p>The fade is 12 dp of `UI_PAPER` at the foot of the box -- the
-         * panel's own ink, saying there is more below. While a slider is being
-         * dragged the panel has no ink at all (the photograph is behind it), so
-         * that 12 dp becomes a white bar across the picture. Reported as
-         * 「调节参数的时候底下有一条白色的东西」.
-         */
-        static volatile boolean fadeOn = true;
-
-        CappedScroll(android.content.Context context, int cap) {
-            super(context);
-            this.cap = cap;
-            setVerticalScrollBarEnabled(false);
-        }
-
-        /** The page's own header and cells are outside this box: see `capPanel`. */
-        void setCap(int px) {
-            if (px == cap) return;
-            cap = px;
-            requestLayout();
-        }
-
-        private final android.graphics.Paint fade = new android.graphics.Paint();
-
-        /**
-         * **The last row fades instead of being cut.**
-         *
-         * <p>A capped box ends in the middle of the list, and a text line cut
-         * by an invisible edge reads as a rendering fault rather than as "there
-         * is more". 12 dp of the panel's own colour, only while there is
-         * something below, says which way the page continues without drawing a
-         * bar and without spending a percent of the photograph.
-         */
-        @Override protected void dispatchDraw(android.graphics.Canvas c) {
-            super.dispatchDraw(c);
-            if (!fadeOn || !canScrollVertically(1)) return;
-            final float h = 12f * getResources().getDisplayMetrics().density;
-            final float top = getHeight() - h;
-            if (top <= 0f) return;
-            fade.setShader(new android.graphics.LinearGradient(0f, top, 0f, getHeight(),
-                    UI_PAPER & 0x00FFFFFF, UI_PAPER,
-                    android.graphics.Shader.TileMode.CLAMP));
-            c.drawRect(0f, top, getWidth(), getHeight(), fade);
-            fade.setShader(null);
-        }
-
-        @Override protected void onMeasure(int widthSpec, int heightSpec) {
-            final int mode = MeasureSpec.getMode(heightSpec);
-            final int size = MeasureSpec.getSize(heightSpec);
-            // **An EXACTLY height is obeyed.** This used to re-measure at
-            // `AT_MOST(min(size, cap))`, which made the view always report its
-            // *content* height -- so `animateHeightTo` writing `lp.height` every
-            // frame changed nothing at all: a sub-page whose height shrank was a
-            // cut, and the cap made it look like the animation only worked one
-            // way. `naturalHeight` still asks with UNSPECIFIED, which is the
-            // branch below.
-            if (mode == MeasureSpec.EXACTLY) {
-                super.onMeasure(widthSpec, heightSpec);
-                return;
-            }
-            // **A box may not report more than the room it was given.** This
-            // used to measure at `cap` whatever the parent offered: a tab page
-            // is `PANEL_CAP_DP` tall and spends 38 dp on its header, so a box
-            // that insisted on 230 dp sat in a 192 dp slot. A ScrollView
-            // scrolls to its *measured* height, so the bottom 38 dp of every
-            // page -- the last row, the 局部 · 曝光 rows -- could not be
-            // reached at all. Reported as 「很多面板都拉不到最底下的参数」.
-            // UNSPECIFIED (ie. `naturalHeight`) still measures at `cap`, so
-            // the off-screen measurement the page swap relies on is unchanged.
-            final int limit = mode == MeasureSpec.AT_MOST ? Math.min(cap, size) : cap;
-            super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST));
-            if (getMeasuredHeight() > limit) {
-                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.EXACTLY));
-            }
-        }
-    }
 
     private ScrollView scrollOf(View content) {
         final ScrollView scroll = new ScrollView(this);
@@ -27840,7 +27526,8 @@ public class MainActivity extends Activity {
 
     private View buildDrawerHandle() {
         final android.widget.FrameLayout box = new android.widget.FrameLayout(this);
-        box.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
+        box.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
         final View pill = new View(this);
         pill.setBackground(LrTheme.roundRect(0x4DFFFFFF, dp(2)));
         box.addView(pill, new android.widget.FrameLayout.LayoutParams(
@@ -28026,6 +27713,65 @@ public class MainActivity extends Activity {
         else if (subBarKind == 5) idx = Math.max(0, edgePageIndex);
         else idx = viewPage;
         lrSubBar.setActive(idx);
+        refreshSubBarModifiedDots();
+    }
+
+    private void refreshSubBarModifiedDots() {
+        if (lrSubBar == null) return;
+        if (subBarKind == 2) {
+            boolean curveEdited = false;
+            if (curvePoints != null) {
+                for (int i = 0; i < curvePoints.length; ++i) {
+                    if (curvePoints[i] != null && curvePoints[i].size() != 2) {
+                        curveEdited = true;
+                        break;
+                    }
+                }
+            }
+            boolean hslEdited = false;
+            for (int i = 0; i < 8; ++i) {
+                if (Math.abs(hslHue[i]) > 0.5f || Math.abs(hslSat[i]) > 0.5f || Math.abs(hslLum[i]) > 0.5f) {
+                    hslEdited = true;
+                    break;
+                }
+            }
+            boolean cbEdited = false;
+            for (int i = 0; i < 4; ++i) {
+                if (Math.abs(cbSat[i]) > 0.01f || Math.abs(cbLum[i]) > 0.5f) {
+                    cbEdited = true;
+                    break;
+                }
+            }
+            final boolean toneMod = Math.abs(cameraEv) > 0.01f || Math.abs(viewExposure) > 0.01f
+                    || Math.abs(viewContrast) > 0.5f || Math.abs(viewHighlights) > 0.5f
+                    || Math.abs(viewShadows) > 0.5f || Math.abs(viewWhite) > 0.5f
+                    || Math.abs(viewBlack) > 0.5f || Math.abs(viewBrightness) > 0.5f || curveEdited;
+            final boolean colorMod = Math.abs(viewTemperature) > 0.5f || Math.abs(viewTint) > 0.5f
+                    || Math.abs(viewVibrance) > 0.5f || Math.abs(viewSaturation) > 0.5f
+                    || wbPreset != 0
+                    || Math.abs(wbKelvin - 5500f) > 5f || Math.abs(wbTint) > 0.5f
+                    || hslEdited || cbEdited;
+            final boolean effectMod = Math.abs(viewTexture) > 0.5f || Math.abs(viewVignette) > 0.5f
+                    || glowOn;
+            final boolean detailMod = Math.abs(viewSharpen) > 0.5f
+                    || Math.abs(viewSharpenRadius - 1f) > 0.02f || Math.abs(viewSharpenMask) > 0.5f;
+            lrSubBar.setModifiedFlags(new boolean[]{toneMod, colorMod, effectMod, detailMod});
+        } else if (subBarKind == 4) {
+            final boolean cropMod = geometryCropW < 0.999f || geometryCropH < 0.999f
+                    || Math.abs(geometryCropX) > 0.001f || Math.abs(geometryCropY) > 0.001f;
+            final boolean rotMod = geometryTurns != 0 || Math.abs(geometryRotation) > 0.05f
+                    || geometryFlipH || geometryFlipV;
+            final boolean fmtMod = formatIndex != 0;
+            lrSubBar.setModifiedFlags(new boolean[]{cropMod, rotMod, fmtMod});
+        } else if (subBarKind == 5) {
+            final boolean borderMod = overscanOn;
+            final boolean dateMod = dateOn;
+            final boolean pfMod = pfKind != null && !"none".equals(pfKind);
+            final boolean tplMod = frameTemplate != null && !frameTemplate.isEmpty();
+            lrSubBar.setModifiedFlags(new boolean[]{borderMod, dateMod, pfMod, tplMod});
+        } else {
+            lrSubBar.setModifiedFlags(null);
+        }
     }
 
     private void showSubBar(boolean on) {
@@ -28067,6 +27813,7 @@ public class MainActivity extends Activity {
             if (landscapeMode) return;
             setPanelCollapsed(!panelCollapsed);
         } else {
+            if (activeTabIndex == 2) leaveOpticsDraftIfNeeded();
             activeTabIndex = index;
             setPanelCollapsed(false);
             setTab(index);
@@ -28111,10 +27858,9 @@ public class MainActivity extends Activity {
         if (page == null || (panels[5] != null && page == panels[5])) return;
         page.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
             if (landscapeMode) return;
-            // **展开的胶片栏不受这个上限管。** 它按自己的三行高度长，画布跟着
-            // 缩 —— 在这里压回 230 dp 就是把刚拉起来的那一截重新切掉。
             if (shelfExpanded && panels.length > 0 && v == panels[0]) return;
-            final int cap = dp(PANEL_CAP_DP);
+            final int cap = (panels.length > 0 && panels[0] != null && v == panels[0])
+                    ? filmPanelCapPx() : dp(PANEL_CAP_DP);
             // **The page's own height is the first thing to clamp.** After an
             // entrance the height is an explicit `lp.height` (see
             // `animateHeightTo`), and a LinearLayout hands its child an
@@ -28232,7 +27978,12 @@ public class MainActivity extends Activity {
         }
         final boolean animate = panelCollapsed != collapsed
                 && controls != null && controls.getHeight() > 0;
+        final boolean wasCollapsed = panelCollapsed;
         panelCollapsed = collapsed;
+        if (wasCollapsed != collapsed && activeTabIndex == 2) {
+            if (collapsed) leaveOpticsDraftIfNeeded();
+            else enterOpticsDraftView();
+        }
         if (lrBottomBar != null) {
             lrBottomBar.setSelection(activeTabIndex, !collapsed, animate);
         }
@@ -28382,6 +28133,7 @@ public class MainActivity extends Activity {
         SHARE_DEFAULTS.put("cseed", 1.0);
         SHARE_DEFAULTS.put("fseed", 1.0);
         SHARE_DEFAULTS.put("ftsa", 1.0);
+        SHARE_DEFAULTS.put("fs", 1.0);
     }
 
     /** Drop the keys still holding their default, and the flat curves. */
@@ -28438,22 +28190,29 @@ public class MainActivity extends Activity {
         final android.app.Dialog dialog = new android.app.Dialog(this);
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackgroundColor(UI_PAPER);
+        sheet.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
         View cap = new View(this);
-        cap.setBackgroundColor(UI_BLUE);
-        sheet.addView(cap, new LinearLayout.LayoutParams(-1, dp(3)));
+        cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
+        LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        capLp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        capLp.topMargin = dp(10);
+        capLp.bottomMargin = dp(2);
+        sheet.addView(cap, capLp);
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(16), 0, dp(16), 0);
-        head.addView(label("预设 / PRESETS", 12, UI_INK, tfHan),
-                new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView close = label("关闭", 9, UI_MUTED, tfHan);
-        close.setPadding(dp(12), dp(14), 0, dp(14));
+        head.setPadding(dp(18), 0, dp(18), 0);
+        final TextView pTitle = label("预设 / PRESETS", 13.5f, UI_INK, tfHan);
+        weight(pTitle, 500);
+        head.addView(pTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView close = label("关闭", 11.5f, UI_MUTED, tfHan);
+        close.setPadding(dp(12), dp(12), dp(4), dp(12));
+        close.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, dp(8)));
         close.setOnClickListener(v -> dialog.dismiss());
         head.addView(close);
-        sheet.addView(head, new LinearLayout.LayoutParams(-1, dp(54)));
+        sheet.addView(head, new LinearLayout.LayoutParams(-1, dp(48)));
 
         TextView note = label("一套参数（胶片、曝光、光学、构图、片边、日期）。分享出去是一段文本，对方粘贴导入即可。",
                 8.5f, UI_MUTED, tfHan);
@@ -28568,7 +28327,7 @@ public class MainActivity extends Activity {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
             dialog.getWindow().setGravity(android.view.Gravity.BOTTOM);
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dialog.getWindow().setDimAmount(0.35f);
+            dialog.getWindow().setDimAmount(0.42f);
         }
     }
 
@@ -28590,6 +28349,7 @@ public class MainActivity extends Activity {
                 p.put("look", lookToJson(captureLook()));
                 list.put(p);
                 storePresetList(list);
+                if (lrFilmBrowser != null) lrFilmBrowser.refresh();
                 showInAppToast("已保存预设「" + n + "」");
             } catch (Throwable t) {
                 showInAppToast("保存失败：" + t.getMessage());
@@ -28816,7 +28576,8 @@ public class MainActivity extends Activity {
         final android.app.Dialog dialog = new android.app.Dialog(this);
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
+        sheet.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
         View cap = new View(this);
         cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
         LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(dp(36), dp(4));
@@ -28951,7 +28712,8 @@ public class MainActivity extends Activity {
         final android.app.Dialog dialog = new android.app.Dialog(this);
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
+        sheet.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
         View cap = new View(this);
         cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
         LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(dp(36), dp(4));
@@ -29039,7 +28801,7 @@ public class MainActivity extends Activity {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
             dialog.getWindow().setGravity(android.view.Gravity.BOTTOM);
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dialog.getWindow().setDimAmount(0.55f);
+            dialog.getWindow().setDimAmount(0.42f);
         }
     }
 
@@ -29288,22 +29050,29 @@ public class MainActivity extends Activity {
         final android.app.Dialog dialog = new android.app.Dialog(this);
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackgroundColor(UI_PAPER);
+        sheet.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
         View cap = new View(this);
-        cap.setBackgroundColor(UI_BLUE);
-        sheet.addView(cap, new LinearLayout.LayoutParams(-1, dp(3)));
+        cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
+        LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        capLp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        capLp.topMargin = dp(10);
+        capLp.bottomMargin = dp(2);
+        sheet.addView(cap, capLp);
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(16), 0, dp(16), 0);
-        head.addView(label(title, 12, UI_INK, tfHan), new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView close = label("关闭", 9, UI_MUTED, tfHan);
-        close.setPaintFlags(close.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
-        close.setPadding(dp(12), dp(14), 0, dp(14));
+        head.setPadding(dp(18), 0, dp(18), 0);
+        final TextView cTitle = label(title, 13.5f, UI_INK, tfHan);
+        weight(cTitle, 500);
+        head.addView(cTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView close = label("关闭", 11.5f, UI_MUTED, tfHan);
+        close.setPadding(dp(12), dp(12), dp(4), dp(12));
+        close.setBackground(LrTheme.rippleRoundRect(0x00000000, LrTheme.RIPPLE, dp(8)));
         close.setOnClickListener(v -> dialog.dismiss());
         head.addView(close);
-        sheet.addView(head, new LinearLayout.LayoutParams(-1, dp(54)));
+        sheet.addView(head, new LinearLayout.LayoutParams(-1, dp(48)));
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout list = new LinearLayout(this);
@@ -29372,7 +29141,7 @@ public class MainActivity extends Activity {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
             dialog.getWindow().setGravity(android.view.Gravity.BOTTOM);
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dialog.getWindow().setDimAmount(0.35f);
+            dialog.getWindow().setDimAmount(0.42f);
         }
     }
 
@@ -29422,6 +29191,11 @@ public class MainActivity extends Activity {
 
     private void refreshMeterChip() {
         if (meterChip == null) return;
+        if (!ENABLE_AUTO_EXPOSURE_UI) {
+            meterChip.setVisibility(View.GONE);
+            return;
+        }
+        meterChip.setVisibility(View.VISIBLE);
         // **The second engine has no metering method to choose.**
         //
         // fotufilm's exposure is the print's own Auto Levels: the engine reads
@@ -29848,6 +29622,7 @@ public class MainActivity extends Activity {
         hueCorrection = 1f;
         filmStrength = 1f;
         setBarProgress(strengthBar, 0f, 1f, filmStrength);
+        if (lrFilmBrowser != null) lrFilmBrowser.syncHeaderAndStrength();
         refreshKnob();
         if (session != null) { applyParams(); renderImage(); }
     }
@@ -30181,58 +29956,75 @@ public class MainActivity extends Activity {
     }
 
     private void toggleOriginal() {
-        if (beforeBitmap == null) {
+        if (beforeBitmap == null || beforeBitmap.isRecycled()) {
             showInAppToast("先导入一张照片");
             return;
         }
-        // An unrendered import is already the original: pressing this must not
-        // become the thing that starts a render. **Unless a film is chosen** --
-        // a frame reopened on 原图 carries its look but no bitmap, and it has to
-        // be able to come back to the developed side.
-        if (showingOriginal && lastRenderedBitmap == null && filmStock == null) {
+        final boolean hasOpticsDraft = filmStock == null && !snapshotOpticsParams().isNeutral();
+        if (showingOriginal
+                && (lastRenderedBitmap == null || lastRenderedBitmap.isRecycled())
+                && filmStock == null && !hasOpticsDraft) {
             showInAppToast("选一张胶片后才会渲染");
             return;
         }
         showingOriginal = !showingOriginal;
         if (showingOriginal) {
-            // **The panel has to work here too, or there is nothing to compare
-            // against.** Showing the untouched source meant the glow sliders
-            // were live but invisible on 原图 -- the one place a before/after
-            // is actually readable.
-            refreshOriginalGlow();
-            emptyState.setVisibility(View.GONE);
+            ++originalGlowGen;
+            if (originalGlowBitmap != null) {
+                originalGlowBitmap.recycle();
+                originalGlowBitmap = null;
+            }
+            if (compare != null) {
+                compare.setHolding(false);
+                compare.setSplitMode(false);
+                compare.setAfter(null);
+                compare.setVisibility(View.VISIBLE);
+            }
+            if (emptyState != null) emptyState.setVisibility(View.GONE);
             if (rawState != null) rawState.setVisibility(View.GONE);
-            compare.setVisibility(View.VISIBLE);
-            // **Not a negative, and not a developed picture either.** A raw is
-            // the sensor's own reading: linear, no white balance, no colour
-            // matrix, no tone curve -- which is why "刚导入时的原图" reads as
-            // "the image is broken". Lightroom has already done all of that by
-            // the time it shows you the frame; here the film and the paper are
-            // what develop it. (Calling it a negative would be wrong twice
-            // over: it is positive, and it is not film.)
-            statusText.setText("ORIGINAL · RAW 原始数据（未调色，选胶片后才成片）");
+            if (histogram != null) histogram.setBitmap(beforeBitmap);
+            statusText.setText(isRawFile
+                    ? "原图预览 · RAW 原始画面（再按恢复胶片）"
+                    : "原图预览（再按恢复胶片）");
             setOriginalVisual(true);
             updateFilmSelection();
-            // **The original is not the render.** Every slider on 光学 / 冲印
-            // acts after the engine returns, so with the source on the canvas
-            // they are pointing at a picture that cannot reach them -- and a
-            // drag used to re-render, which threw the user back onto the film
-            // without asking.
             refreshPanelLocks();
+            refreshOpticsModeBar();
             schedulePersist();
             return;
         }
         setOriginalVisual(false);
-        if (lastRenderedBitmap != null) {
-            compare.setAfter(lastRenderedBitmap);
-            compare.setVisibility(View.VISIBLE);
-            emptyState.setVisibility(View.GONE);
-            if (rawState != null) rawState.setVisibility(View.GONE);
-            statusText.setText("LIVE");
+        if (filmStock == null && hasOpticsDraft) {
+            requestOpticsDraftPreview(false);
             updateFilmSelection();
             refreshPanelLocks();
+            refreshOpticsModeBar();
             schedulePersist();
+        } else if (shouldUseOpticsDraft() && opticsDirty) {
+            requestOpticsDraftPreview(false);
+            updateFilmSelection();
+            refreshPanelLocks();
+            refreshOpticsModeBar();
+            schedulePersist();
+        } else if (lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled()) {
+            compare.setAfter(lastRenderedBitmap);
+            compare.setVisibility(View.VISIBLE);
+            if (emptyState != null) emptyState.setVisibility(View.GONE);
+            if (rawState != null) rawState.setVisibility(View.GONE);
+            if (histogram != null) histogram.setBitmap(lastRenderedBitmap);
+            statusText.setText("已恢复胶片模拟");
+            updateFilmSelection();
+            refreshPanelLocks();
+            refreshOpticsModeBar();
+            refreshComparePill();
+            schedulePersist();
+        } else if (isFotuStock(filmStock)) {
+            updateFilmSelection();
+            refreshPanelLocks();
+            renderFotu();
         } else if (session != null && uiReady) {
+            updateFilmSelection();
+            refreshPanelLocks();
             renderImage();
         }
     }
@@ -30573,12 +30365,8 @@ public class MainActivity extends Activity {
     }
 
     private void onEdgeChanged() {
-        // **The strength changes nothing the engine was told.** Both pictures it
-        // mixes are already in memory, so the release path is one pass over the
-        // pixels -- no parameters, no render.
         if (lastEditedBar == strengthBar && strengthBar != null) {
-            applyStrengthToCanvas();
-            schedulePersist();
+            commitFilmStrength();
             return;
         }
         // **On the original there is no chain to re-render.** Glow is a pure
@@ -30634,35 +30422,48 @@ public class MainActivity extends Activity {
         // with every frame and the canvas flickered with thumbnails that were
         // not the export's.
         if (batchExportRunning) return;
-        if (session == null || beforeBitmap == null) return;
+        if (frameLoading || session == null || beforeBitmap == null || sourceUri == null) return;
         // **Nothing is developed before an engine is chosen.** The cards are a
         // catalogue at that point -- box fronts, no loaders -- and a preview
         // drawn by an engine the user did not pick answers a question nobody
         // asked. The switch beside the title is the only way in.
         if (shelfEngine.isEmpty()) return;
         final String passEngine = shelfEngine;
+        final Uri passUri = sourceUri;
+        final int passEpoch = renderEpoch;
+        final SpektraLabEngine.Session passSession = session;
+        final String passRawPath = rawFilePath;
         // **Every card the shelf's engine can draw**, in shelf order, the
         // visible brand first. A card the engine does not ship is greyed and is
         // not queued: there is nothing to render for it.
+        final java.util.List<String> reps = new java.util.ArrayList<>();
         final java.util.List<String> pending = new java.util.ArrayList<>();
         final java.util.List<String> rest = new java.util.ArrayList<>();
-        for (int i = 0; i < filmCards.size(); ++i) {
-            final Object tag = filmCards.get(i).getTag();
-            if (!(tag instanceof String)) continue;
-            final String id = (String) tag;
-            // `original` is not a stock: it has no profile, and asking for one
-            // threw `no profile 'original'` on the first card of every pass,
-            // which cost a retry round and a log line per launch.
-            if ("original".equals(id)) continue;
+        final java.util.Set<String> repSet = new java.util.HashSet<>();
+        for (String catId : BRAND_IDS) {
+            final String rep = pickRepStockForCategory(catId);
+            if (rep != null) repSet.add(cardKeyFor(rep));
+        }
+        final java.util.List<String> allIds = new java.util.ArrayList<>(filmIds.size() + fotuIds.size());
+        allIds.addAll(filmIds);
+        for (int i = 0; i < fotuIds.size(); ++i) {
+            final String fid = fotuIds.get(i);
+            if (!fotuMerged(fid)) allIds.add(FotuFilm.PREFIX + fid);
+        }
+        for (int i = 0; i < allIds.size(); ++i) {
+            final String id = allIds.get(i);
             if (!engineHasFor(id, passEngine)) continue;
             final String key = cardKeyFor(id);
-            if (filmThumbs.containsKey(thumbKey(key))) continue;
-            // It already said "无法预览"; a tap is the next attempt, not a pass.
+            if (filmThumbs.containsKey(thumbKeyFor(passUri, key))) continue;
             if (prefetchFails.containsKey(key)) continue;
-            if (matchesFilter(id, brandFilter)) pending.add(id);
+            if (repSet.contains(key)) reps.add(id);
+            else if (matchesFilter(id, brandFilter)) pending.add(id);
             else rest.add(id);
         }
-        pending.addAll(rest);
+        reps.addAll(pending);
+        reps.addAll(rest);
+        pending.clear();
+        pending.addAll(reps);
         if (pending.isEmpty()) return;
 
         final int generation = ++prefetchGeneration;
@@ -30672,7 +30473,9 @@ public class MainActivity extends Activity {
         markFile("prefetch start engine=" + passEngine + (shelfEngine.isEmpty() ? " (neutral)" : "")
                 + " cards=" + pending.size()
                 + " sess=" + (session != null) + " before=" + (beforeBitmap != null));
-        prefetchThread = new Thread(() -> prefetchPass(pending, generation, passEngine), "film-prefetch");
+        prefetchThread = new Thread(
+                () -> prefetchPass(pending, generation, passEngine, passUri, passEpoch, passSession, passRawPath),
+                "film-prefetch");
         prefetchThread.setPriority(Thread.MIN_PRIORITY);
         prefetchThread.start();
     }
@@ -30685,12 +30488,16 @@ public class MainActivity extends Activity {
      * the photograph again on its own chain for every card, so it waits a
      * canvas render out before it starts one.
      */
-    private void prefetchPass(java.util.List<String> pending, int generation, String passEngine) {
+    private void prefetchPass(java.util.List<String> pending, int generation, String passEngine,
+                              Uri passUri, int passEpoch, SpektraLabEngine.Session passSession,
+                              String passRawPath) {
         final SpektraLabEngine prefetchEngine = engine;
         final boolean fotu = "fotu".equals(passEngine);
         int sinceTrim = 0;
         try {
             if (!fotu) {
+                if (passEpoch != renderEpoch || frameLoading || session != passSession
+                        || passSession == null) return;
                 // The queue renders the `live` tier, whose long edge is the
                 // session's `io.preview_long_edge`; `preview` is a fixed
                 // 3400 px in the engine, which is why the cards used to crawl.
@@ -30699,14 +30506,19 @@ public class MainActivity extends Activity {
                 prefetchEdgeMoved = true;
             }
             for (int i = 0; i < pending.size(); ++i) {
-                if (generation != prefetchGeneration || !prefetchRunning) return;
+                if (generation != prefetchGeneration || passEpoch != renderEpoch
+                        || frameLoading || !prefetchRunning
+                        || passUri == null || !passUri.equals(sourceUri)) return;
+                if (!fotu && session != passSession) return;
                 final String id = pending.get(i);
                 final String key = cardKeyFor(id);
-                if (filmThumbs.containsKey(thumbKey(key))) continue;
+                if (filmThumbs.containsKey(thumbKeyFor(passUri, key))) continue;
                 if (fotu) {
                     // Both are CPU work on the same phone: wait the render out.
                     for (int guard = 0; rendering || fotuRendering || wbDecoding; ++guard) {
-                        if (generation != prefetchGeneration || !prefetchRunning || appPaused) return;
+                        if (generation != prefetchGeneration || passEpoch != renderEpoch
+                                || frameLoading || !prefetchRunning || appPaused
+                                || !passUri.equals(sourceUri)) return;
                         if (guard > 900) return;          // ninety seconds: give the queue back
                         try { Thread.sleep(100); } catch (InterruptedException ie) { return; }
                     }
@@ -30714,12 +30526,19 @@ public class MainActivity extends Activity {
                 final long t0 = nowMs();
                 Bitmap thumb;
                 try {
-                    thumb = fotu ? renderFotuCardThumb(id) : renderStockThumbnail(id);
+                    thumb = fotu
+                            ? renderFotuCardThumb(id, passUri, passRawPath, passEpoch)
+                            : renderStockThumbnail(id, passSession, passEpoch);
                 } catch (Throwable t) {
                     final String why = String.valueOf(t);
                     markFile("prefetch card-fail " + id + ": " + t);
                     runOnUiThread(() -> notePrefetchFailure(key, why));
                     continue;
+                }
+                if (generation != prefetchGeneration || passEpoch != renderEpoch
+                        || frameLoading || !prefetchRunning || !passUri.equals(sourceUri)) {
+                    if (thumb != null && !thumb.isRecycled()) thumb.recycle();
+                    return;
                 }
                 final long ms = nowMs() - t0;
                 // **A card is a pipeline rebuild, and a rebuild leaves planes.**
@@ -30737,9 +30556,14 @@ public class MainActivity extends Activity {
                     continue;
                 }
                 try { DebugSink.text("prefetch-timing", id + " " + ms + " ms"); } catch (Throwable ignored) { }
+                final Bitmap readyThumb = thumb;
                 runOnUiThread(() -> {
-                    if (generation != prefetchGeneration) return;
-                    filmThumbs.put(thumbKey(key), thumb);
+                    if (generation != prefetchGeneration || passEpoch != renderEpoch
+                            || frameLoading || !passUri.equals(sourceUri)) {
+                        if (!readyThumb.isRecycled()) readyThumb.recycle();
+                        return;
+                    }
+                    filmThumbs.put(thumbKeyFor(passUri, key), readyThumb);
                     prefetchFails.remove(key);
                     prefetchFailWhy.remove(key);
                     updateCardThumb(id);
@@ -30752,7 +30576,12 @@ public class MainActivity extends Activity {
     }
 
     /** One fotufilm card: its own chain, its own medium, scaled to the card. */
-    private Bitmap renderFotuCardThumb(String cardId) {
+    private Bitmap renderFotuCardThumb(String cardId, Uri targetUri, String targetRawPath,
+                                       int expectedEpoch) {
+        if (expectedEpoch != renderEpoch || frameLoading
+                || targetUri == null || !targetUri.equals(sourceUri)) {
+            return null;
+        }
         // **A card's key is not an engine's id.** A merged card carries the
         // first engine's id, so asking fotufilm for `fujifilm_c200` looked up a
         // skeleton that does not exist and threw on the spot: every one of the
@@ -30766,7 +30595,11 @@ public class MainActivity extends Activity {
         java.io.File file = null;
         try {
             // 横屏的卡片是竖屏的 1.75 倍宽，缩略图跟着要更大的源。
-            file = fotuDevelop(fid, medium, filmCols > 1 ? 480 : FOTU_CARD_EDGE, "c", false);
+            file = fotuDevelopFor(targetUri, targetRawPath, fid, medium,
+                    filmCols > 1 ? 480 : FOTU_CARD_EDGE, "c", false, "jpg", "");
+            if (expectedEpoch != renderEpoch || frameLoading || !targetUri.equals(sourceUri)) {
+                return null;
+            }
             final Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
             if (bmp == null) {
                 lastThumbFailure = "decode null";
@@ -30927,9 +30760,14 @@ public class MainActivity extends Activity {
      *  The session is left sitting on whichever film this card asked for; the
      *  next render or export states its own film in its own delta, so there is
      *  no bookkeeping here to fall out of step. */
-    private Bitmap renderStockThumbnail(String stock) {
-        final SpektraLabEngine.Session s = session;
-        if (s == null) { lastThumbFailure = "no session"; markFile("thumb: no session " + stock); return null; }
+    private Bitmap renderStockThumbnail(String stock, SpektraLabEngine.Session expectedSession,
+                                        int expectedEpoch) {
+        final SpektraLabEngine.Session s = expectedSession;
+        if (s == null || expectedEpoch != renderEpoch || frameLoading) {
+            lastThumbFailure = "no session";
+            markFile("thumb: no session " + stock);
+            return null;
+        }
         // A fotufilm card is drawn, not developed: its id is not a profile file
         // name, and letting it through would leave this card showing whatever
         // the previous stock left on the session.
@@ -30941,7 +30779,11 @@ public class MainActivity extends Activity {
         CrashTrail.mark(this, "prefetch:card " + stock);
         synchronized (renderMutex) {
             try {
-                if (s != session) { lastThumbFailure = "session moved"; markFile("thumb: session moved " + stock); return null; }
+                if (s != session || expectedEpoch != renderEpoch || frameLoading) {
+                    lastThumbFailure = "session moved";
+                    markFile("thumb: session moved " + stock);
+                    return null;
+                }
                 // **The whole parameter set, not just film+paper.** A delta
                 // that carries `film_stock` is a stock change, and the engine
                 // answers a stock change by rebuilding the parameter tree --
@@ -31518,6 +31360,20 @@ public class MainActivity extends Activity {
         styleRange(bar);
         ((DialBar) bar).setValueFormat(p -> rangeText(
                 rangeSnap(lo + (hi - lo) * p / 1000f, lo, hi, step), step));
+        value.setOnClickListener(v -> {
+            final float cur = rangeSnap(lo + (hi - lo) * bar.getProgress() / 1000f, lo, hi, step);
+            editNumber(name, lo, hi, cur, nv -> {
+                final float snapped = rangeSnap(nv, lo, hi, step);
+                bar.setProgress(Math.max(0, Math.min(1000,
+                        Math.round((snapped - lo) / (hi - lo) * 1000f))));
+                apply.accept(snapped);
+                value.setText(rangeText(snapped, step));
+                markValue(value, snapped, def, lo, hi);
+            }, () -> {
+                lastEditedBar = bar;
+                onEdgeChanged();
+            });
+        });
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
                 float v = rangeSnap(lo + (hi - lo) * progress / 1000f, lo, hi, step);
@@ -31658,6 +31514,7 @@ public class MainActivity extends Activity {
         activeTabIndex = active;
         setComposeFocus(active == 4 && composeSubPage != 2 && !panelCollapsed);
         if (active == 1 && printBody != null) showPrintGroup(printGroup);
+        if (active == 2 && (!panelCollapsed || landscapeMode)) enterOpticsDraftView();
         if (active == 3) refreshLocalPanel();
         if (active == 4) showComposePage(composeSubPage);
         if (active == 5) {
@@ -31699,9 +31556,7 @@ public class MainActivity extends Activity {
         }
         // The strip belongs to the page, so it is decided here and nowhere else.
         refreshSubBar();
-        // 进胶片页先自检一次：卡片上的加载动画只有 updateCardThumb 能摘掉，
-        // 队列一旦在重建中途结束，它就再也没人摘了（见 healShelfOnEntry）。
-        if (active == 0 && filmCardStrip != null) filmCardStrip.post(this::healShelfOnEntry);
+        if (active == 0 && lrFilmBrowser != null) lrFilmBrowser.post(this::healShelfOnEntry);
         // 横屏：相纸行钉在右栏底部，只有胶片页用它。
         applyEditorChrome();
         if (fotuPanel != null) {
@@ -31806,7 +31661,7 @@ public class MainActivity extends Activity {
                     ? "冲印之后的亮度推拉：亮部到白的地方拉不回来。要改底片的受光量，用「冲印 → 影调」的「曝光」"
                     : "冲印之后的亮度推拉：亮部到白的地方拉不回来。要改受光量，用上面的「相机曝光」");
         }
-        final boolean locked = !panelsLive();
+        final boolean locked = (beforeBitmap == null && session == null && !isFotuStock(filmStock));
         if (viewLockNote != null) viewLockNote.setVisibility(locked ? View.VISIBLE : View.GONE);
         if (viewRoot == null) return;
         for (int i = 0; i < viewRoot.getChildCount(); ++i) {
@@ -31819,6 +31674,7 @@ public class MainActivity extends Activity {
         // The page's own rules run again on the way out (a JPEG cannot re-decode
         // its white balance), or the blanket enable would undo them.
         if (!locked) refreshViewPanel();
+        else refreshOpticsModeBar();
     }
 
     /**
@@ -32451,6 +32307,9 @@ public class MainActivity extends Activity {
             showInAppToast("先导入一张照片");
             return;
         }
+        if (filmStock != null && (opticsDirty || opticsDraftShowing)) {
+            leaveOpticsDraftIfNeeded();
+        }
         showExportPanel();
     }
 
@@ -32612,7 +32471,8 @@ public class MainActivity extends Activity {
         exportPanel = new android.app.Dialog(this);
         final LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(LrTheme.topRoundedSheet(LrTheme.BG_SHEET, dp(16)));
+        sheet.setBackground(LrTheme.topRoundedGlassSheet(
+                LrTheme.BG_SHEET_GLASS, 0x26FFFFFF, dp(16), Math.max(1, dp(0.75f))));
         final View cap = new View(this);
         cap.setBackground(LrTheme.roundRect(0xFF4A4A55, dp(2)));
         final LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(dp(36), dp(4));
@@ -33078,1103 +32938,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /**
-     * The stage's picture, and the two ways to see what the film did: hold it
-     * to see the frame before, or drag the middle line to keep both in view.
-     *
-     * Each side is drawn fit-inside, in its own frame: a rebate makes the
-     * "after" a different shape from the raw, and cropping one to match the
-     * other would misrepresent what is being compared.
-     */
-    private static class CompareView extends View {
-        private final android.graphics.Paint paint =
-                new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
-        private final android.graphics.RectF dst = new android.graphics.RectF();
-        /** Scratch for the turned picture's own rectangle; `dst` stays the frame. */
-        private final android.graphics.RectF frameRect = new android.graphics.RectF();
-        private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
-        private final float slop;
-        private final float density;
-        private Bitmap before, after;
-        /**
-         * The frame exactly as the engine handed it over. `after` is the same
-         * object unless the activity has replaced it with the HDR copy -- and
-         * every "is this still the same frame" question has to be asked of
-         * *this*, not of `after`.
-         */
-        private Bitmap sdrAfter;
-        /** Every new `after`, for the HDR copy. Null when nothing wants one. */
-        private java.util.function.Consumer<Bitmap> afterWatcher;
-
-        void setAfterWatcher(java.util.function.Consumer<Bitmap> w) { afterWatcher = w; }
-
-        /** The SDR frame (what an export or a histogram would want). */
-        Bitmap afterBitmap() { return sdrAfter; }
-
-        /** Adopt an HDR copy -- only while it is still the frame it came from. */
-        void setHdrAfter(Bitmap hdr, Bitmap source) {
-            if (hdr == null) return;
-            if (after != source || sdrAfter != source) { hdr.recycle(); return; }
-            after = hdr;
-            invalidate();
-        }
-
-        /** Back to the SDR frame, without a re-render. */
-        void dropHdr() {
-            if (after != sdrAfter) { after = sdrAfter; invalidate(); }
-        }
-        private boolean holding, dragging;
-        /**
-         * Fires when one finger rests on the picture without moving.
-         *
-         * <p>Press-to-compare used to live here as a 500 ms timer, and it fought
-         * every pinch ("一直跟长按对比功能冲突"); it moved to its pill and this
-         * timer was left doing nothing. A live photo is the one thing on this
-         * canvas a still cannot show, so it gets the gesture.
-         */
-        private Runnable longPress;
-        private final Runnable armLongPress = new Runnable() {
-            @Override public void run() { if (longPress != null) longPress.run(); }
-        };
-        private float split, downX, downY;
-        // **The canvas zooms.** A 20 MP frame is inspected at fit size only
-        // down to the whole picture; pinch says "let me see that corner".
-        // Everything stays in `dst`, so the crop frame and any other overlay
-        // that asks `imageRect()` follows the zoom for free.
-        private float zoom = 1f, panX = 0f, panY = 0f;
-        private boolean panning;
-        private long lastTapMs = 0;
-        /** **The divider is opt-in.** Any single-finger drag used to become
-         *  a comparison split, which is what "一直在跟分割线抢手势" was: the
-         *  canvas could not pan without dragging the line instead. Now the
-         *  pill in the corner turns it on. */
-        private boolean splitMode = false;
-        /** 0 off, 1 thirds + centre cross. Set by 构图 → 旋转 only. */
-        private int gridMode = 0;
-
-        /**
-         * **The composition stands inside a safe margin.**
-         *
-         * <p>Entering 构图 (裁切 / 旋转) pulls the picture 30 dp in from the
-         * sides and 26 dp from the band's top and bottom, so all four corners
-         * of the crop frame sit in the comfortable part of the glass -- and
-         * away from the system back gesture. 0 = the full-width preview every
-         * other page uses.
-         */
-        private static final float COMPOSE_INSET_X_DP = 30f;
-        private static final float COMPOSE_INSET_Y_DP = 26f;
-        private float cropInset = 0f;
-        private android.animation.ValueAnimator insetAnim;
-        /** The box the picture is fitted into, recomputed every frame. */
-        private float fitL, fitR, fitT, fitB, fitW, fitH;
-
-        /**
-         * **Rotation is a drag on the picture, not a slider.**
-         *
-         * <p>The dial was better than a seekbar and still the wrong instrument:
-         * levelling a horizon is done by looking at the horizon. So while the
-         * rotate page is in front, one finger turns the picture under itself,
-         * exactly as it does in the editor this is modelled on. The transform
-         * is a `Canvas.rotate` on the view, not a render -- a real re-resample
-         * costs a second on a normal frame and fails outright on a 128 MiB
-         * device -- and the committed angle is applied once, on release.
-         */
-        private boolean rotateMode = false;
-        /** The rotate page uses the same box as every other page: with the
-         *  discarded area dimmed (see `drawRotMask`) there is nothing left for a
-         *  further shrink to explain -- it only made the print smaller. */
-        private static final float ROTATE_SHRINK = 1f;
-        private float previewRotation = 0f;
-        /** A finger is on the ruler or on the picture: the mask goes lighter
-         *  and the calibration grid wakes up. */
-        private boolean rotatingNow;
-        private float gridWake;
-        private android.animation.ValueAnimator gridAnim;
-        private final android.os.Handler gridHandler =
-                new android.os.Handler(android.os.Looper.getMainLooper());
-        private final Runnable gridSleep = () -> wakeGrid(0f);
-        /** ±1 while a quarter turn plays -- and while it is held, waiting for
-         *  the frame that already carries it. */
-        private int quarterDir;
-        /** 1 horizontal, 2 vertical while a flip plays. */
-        private int flipAxis;
-        private float turnT;
-        private android.animation.ValueAnimator turnAnim;
-        private final android.graphics.RectF turnFrom = new android.graphics.RectF();
-        private final android.graphics.RectF turnTo = new android.graphics.RectF();
-        private final android.graphics.Paint maskPaint = new android.graphics.Paint();
-        private final android.graphics.Paint gridHalo = new android.graphics.Paint(
-                android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final android.graphics.Paint gridInk = new android.graphics.Paint(
-                android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private float rotLast = Float.NaN;
-        private float rotTotal = 0f;
-        /** Did this gesture leave the slop? A tap commits nothing. */
-        private boolean rotMoved = false;
-        private float rotDownX, rotDownY;
-        private RotateSink rotateSink;
-
-        interface RotateSink {
-            /** A finger went down: remember the committed angle to fall back to. */
-            void onRotateStart();
-            /** Live, this drag's total in degrees. Do not render from here. */
-            void onRotateDelta(float totalDeg);
-            /** Finger up: commit. */
-            void onRotateCommit(float totalDeg);
-            /** Double tap on the picture. */
-            void onRotateReset();
-        }
-
-        void setRotateSink(RotateSink sink) { rotateSink = sink; }
-
-        void setRotateMode(boolean on) {
-            if (rotateMode == on) return;
-            rotateMode = on;
-            rotLast = Float.NaN;
-            if (!on) {
-                previewRotation = 0f;
-                rotTotal = 0f;
-                // Leaving the page drops every transient of the gesture: a
-                // held quarter turn on a page that is no longer open would keep
-                // drawing the old picture turned.
-                rotatingNow = false;
-                gridHandler.removeCallbacks(gridSleep);
-                if (gridAnim != null) { gridAnim.cancel(); gridAnim = null; }
-                gridWake = 0f;
-                if (turnAnim != null) { turnAnim.cancel(); turnAnim = null; }
-                quarterDir = 0;
-                flipAxis = 0;
-                turnT = 0f;
-            }
-            invalidate();
-        }
-
-        /** Cleared once the rendered frame already carries the rotation. */
-        void setPreviewRotation(float deg) {
-            if (Math.abs(previewRotation - deg) < 0.001f) return;
-            previewRotation = deg;
-            invalidate();
-        }
-
-        /**
-         * **A finger is down, wherever it is.** The ruler and the picture are
-         * the same gesture as far as the canvas is concerned: both lighten the
-         * mask over the discarded area and wake the calibration grid, and both
-         * put the grid back to sleep 300 ms after letting go.
-         */
-        void setRotating(boolean on) {
-            if (rotatingNow == on) return;
-            rotatingNow = on;
-            // A held pose belongs to the turn that produced it. A new gesture
-            // means the user is done looking at it, and the turn must not keep
-            // overriding the angle they are about to drag.
-            if (on && turnT >= 0.999f) {
-                quarterDir = 0;
-                flipAxis = 0;
-                turnT = 0f;
-            }
-            gridHandler.removeCallbacks(gridSleep);
-            if (on) {
-                wakeGrid(1f);
-            } else {
-                gridHandler.postDelayed(gridSleep, 300L);
-            }
-            invalidate();
-        }
-
-        private void wakeGrid(float to) {
-            if (gridAnim != null) {
-                gridAnim.cancel();
-                gridAnim = null;
-            }
-            if (Math.abs(gridWake - to) < 0.005f) {
-                gridWake = to;
-                invalidate();
-                return;
-            }
-            gridAnim = android.animation.ValueAnimator.ofFloat(gridWake, to);
-            gridAnim.setDuration(to > gridWake ? 160L : 320L);
-            gridAnim.setInterpolator(to > gridWake
-                    ? new android.view.animation.DecelerateInterpolator(1.4f)
-                    : new android.view.animation.AccelerateInterpolator(1.2f));
-            gridAnim.addUpdateListener(a -> {
-                gridWake = (float) a.getAnimatedValue();
-                invalidate();
-            });
-            gridAnim.start();
-        }
-
-        /**
-         * **A quarter turn, played rather than cut to.**
-         *
-         * <p>The frame morphs from the current shape to the transposed one over
-         * 240 ms while the picture turns inside it, and the last pose is held
-         * until the render lands. Without the morph the frame would jump to the
-         * new aspect on the first frame -- which is the instant change this
-         * exists to avoid -- and without the hold the screen would go back to
-         * the old orientation for as long as the engine takes.
-         */
-        void animateQuarter(int dir) {
-            if (dir == 0 || dst.width() <= 0f || dst.height() <= 0f) return;
-            quarterDir = dir > 0 ? 1 : -1;
-            flipAxis = 0;
-            turnFrom.set(dst);
-            computeFit(Math.max(1, getWidth()), Math.max(1, getHeight()));
-            // The frame the turned picture will occupy, by the same rule
-            // `drawFit` uses: the transposed rectangle fitted into the band. Not
-            // "the old frame with its sides swapped" -- a 3:2 frame is
-            // width-bound and its 2:3 twin is height-bound, so the two are not
-            // the same size and the swap would land on a smaller frame than the
-            // render then fills.
-            final float w0 = dst.height(), h0 = dst.width();
-            final float k = Math.min(fitW / Math.max(1f, w0), fitH / Math.max(1f, h0));
-            final float w = w0 * k, h = h0 * k;
-            final float cx = dst.centerX(), cy = dst.centerY();
-            turnTo.set(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f);
-            playTurn();
-        }
-
-        /** A flip is the same 240 ms, mirrored: the frame never changes shape. */
-        void animateFlip(boolean horizontal) {
-            if (dst.width() <= 0f || dst.height() <= 0f) return;
-            flipAxis = horizontal ? 1 : 2;
-            quarterDir = 0;
-            turnFrom.set(dst);
-            turnTo.set(dst);
-            playTurn();
-        }
-
-        private void playTurn() {
-            if (turnAnim != null) {
-                turnAnim.cancel();
-                turnAnim = null;
-            }
-            turnT = 0f;
-            turnAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
-            turnAnim.setDuration(240L);
-            turnAnim.setInterpolator(xfEase());
-            turnAnim.addUpdateListener(a -> {
-                turnT = (float) a.getAnimatedValue();
-                invalidate();
-            });
-            turnAnim.start();
-        }
-
-        private void drawTurn(android.graphics.Canvas canvas, Bitmap bmp) {
-            final float t = turnT;
-            if (quarterDir != 0) {
-                dst.set(turnFrom.left + (turnTo.left - turnFrom.left) * t,
-                        turnFrom.top + (turnTo.top - turnFrom.top) * t,
-                        turnFrom.right + (turnTo.right - turnFrom.right) * t,
-                        turnFrom.bottom + (turnTo.bottom - turnFrom.bottom) * t);
-            }
-            final float cx = dst.centerX(), cy = dst.centerY();
-            final int save = canvas.save();
-            if (flipAxis != 0) {
-                final float c = (float) Math.cos(Math.PI * t);       // 1 -> -1
-                final float k = Math.abs(c) < 0.02f ? 0.02f : c;
-                canvas.translate(cx, cy);
-                canvas.scale(flipAxis == 1 ? k : 1f, flipAxis == 2 ? k : 1f);
-                canvas.translate(-cx, -cy);
-                canvas.drawBitmap(bmp, null, dst, paint);
-            } else {
-                final double a = Math.toRadians(quarterDir * 90.0 * t);
-                final float cn = (float) Math.abs(Math.cos(a));
-                final float sn = (float) Math.abs(Math.sin(a));
-                final float bw = Math.max(1f, bmp.getWidth());
-                final float bh = Math.max(1f, bmp.getHeight());
-                // The smallest scale at which the turned picture still covers
-                // the frame it is being turned inside -- exact, not the
-                // bounding box, so 45° does not jump closer than it must.
-                final float k = Math.max(dst.width() / Math.max(1f, bw * cn + bh * sn),
-                        dst.height() / Math.max(1f, bw * sn + bh * cn));
-                final float gw = bw * k, gh = bh * k;
-                frameRect.set(cx - gw / 2f, cy - gh / 2f, cx + gw / 2f, cy + gh / 2f);
-                canvas.rotate(quarterDir * 90f * t, cx, cy);
-                canvas.drawBitmap(bmp, null, frameRect, paint);
-            }
-            canvas.restoreToCount(save);
-            drawRotMask(canvas);
-        }
-
-        /**
-         * **What is being thrown away is dimmed, not hidden.**
-         *
-         * <p>While the picture is turned the frame is the print and everything
-         * outside it is on its way out; drawing that at full brightness made
-         * the frame read as a decoration. 55 % while a finger is down -- the
-         * eye is on the horizon, the edges only need to be legible -- and 82 %
-         * once it is up, because the gesture is over and the frame is the
-         * answer.
-         */
-        private void drawRotMask(android.graphics.Canvas canvas) {
-            float a = previewRotation == 0f ? 0f : (rotatingNow ? 0.55f : 0.82f);
-            // Only a quarter turn changes what the frame *is*: a flip keeps the
-            // same rectangle, so dimming around it for 240 ms would be a pulse
-            // with nothing behind it.
-            if (turnT > 0f && quarterDir != 0) a = Math.max(a, turnT * 0.82f);
-            if (a <= 0.004f) return;
-            final float w = getWidth(), h = getHeight();
-            final float l = Math.max(0f, dst.left), t = Math.max(0f, dst.top);
-            final float r = Math.min(w, dst.right), b = Math.min(h, dst.bottom);
-            maskPaint.setColor(Math.min(255, Math.round(a * 255f)) << 24);
-            if (t > 0f) canvas.drawRect(0f, 0f, w, t, maskPaint);
-            if (b < h) canvas.drawRect(0f, b, w, h, maskPaint);
-            if (l > 0f) canvas.drawRect(0f, t, l, b, maskPaint);
-            if (r < w) canvas.drawRect(r, t, w, b, maskPaint);
-        }
-
-
-        /** Screen angle of a point about the picture's centre. */
-        private float angleAboutPicture(float x, float y) {
-            final float cx = dst.centerX(), cy = dst.centerY();
-            return (float) Math.toDegrees(Math.atan2(x - cx, cy - y));
-        }
-
-        /**
-         * **A grab near the middle turns the picture slowly, not wildly.**
-         *
-         * <p>`atan2` about the centre is the right *direction* and the wrong
-         * *gain*: the angle swept by a finger is `arc / r`, so the same ten
-         * pixels that mean one degree at the edge of the frame mean forty near
-         * the middle. Every editor that lets you turn the picture by hand
-         * either damps this or makes you grab the outside -- Cropper.js v2 gets
-         * away with the raw ratio because it measures the angle *between two
-         * fingers*, and a pair of fingers is never at r = 0.
-         *
-         * <p>So the swept angle is scaled by `r / rMin` below `rMin`, which is
-         * exactly "treat the finger as if it were on a circle of radius rMin":
-         * past that radius nothing changes at all, and inside it the picture
-         * still moves, just at the same rate a hand on the rim would get. The
-         * floor keeps a drag that starts dead centre from freezing.
-         */
-        private float rotationGain(float x, float y) {
-            if (dst.width() <= 0f || dst.height() <= 0f) return 1f;
-            final float dx = x - dst.centerX(), dy = y - dst.centerY();
-            final float r = (float) Math.hypot(dx, dy);
-            final float rMin = Math.max(density * 40f,
-                    Math.min(dst.width(), dst.height()) * 0.18f);
-            if (r >= rMin) return 1f;
-            return Math.max(0.15f, r / rMin);
-        }
-
-        // **Pinch, by hand.** `ScaleGestureDetector` refuses to start until the
-        // fingers are `getScaledMinimumScalingSpan()` apart -- about 27 mm on
-        // this class of phone -- and that value is not configurable. Holding
-        // two fingers closer than that (the natural way to pinch a phone) did
-        // nothing at all: not the zoom, and not the fallback either, because
-        // `isInProgress()` stayed false and the switch below has no
-        // multi-pointer branch any more. So the span is measured here.
-        private boolean pinching = false;
-        private float pinchStartSpan = 0f, pinchStartZoom = 1f;
-        private float pinchStartCx = 0f, pinchStartCy = 0f;
-        private float pinchStartPanX = 0f, pinchStartPanY = 0f;
-        // **The platform's detector, not a hand-rolled one.** Tracking
-        // pointer ids by hand got the sequence wrong: the pinch never moved
-        // the picture and the leftover finger became a comparison drag.
-        // `ScaleGestureDetector` owns that state and reports a factor.
-
-
-        /** Retired: the long press lives on the pill now. Kept so the
-         *  `removeCallbacks` calls stay valid, never posted. */
-        private final Runnable press = new Runnable() {
-            @Override public void run() { }
-        };
-
-        /** **The pill owns "show me the original".** A press on the picture
-         *  used to arm a 500 ms timer that fired in the middle of every pinch,
-         *  which is the "一直跟长按对比功能冲突" report. */
-        void setOnLongPress(Runnable r) { longPress = r; }
-
-        void setHolding(boolean on) {
-            final boolean wanted = on && before != null && after != null;
-            if (holding == wanted) return;
-            holding = wanted;
-            invalidate();
-        }
-
-        CompareView(android.content.Context context) {
-            super(context);
-            density = getResources().getDisplayMetrics().density;
-            slop = android.view.ViewConfiguration.get(context).getScaledTouchSlop();
-        }
-
-        /** Two fingers down: remember the span, the centre and where we were. */
-        private void beginPinch(android.view.MotionEvent e) {
-            if (e.getPointerCount() < 2) return;
-            pinchStartSpan = Math.max(1f, twoFingerSpan(e));
-            pinchStartZoom = zoom;
-            pinchStartCx = (e.getX(0) + e.getX(1)) / 2f;
-            pinchStartCy = (e.getY(0) + e.getY(1)) / 2f;
-            pinchStartPanX = panX;
-            pinchStartPanY = panY;
-            pinching = true;
-            rotLast = Float.NaN;
-            handler.removeCallbacks(press);
-            holding = false;
-            dragging = false;
-            panning = false;
-            split = 0f;
-        }
-
-        private void updatePinch(android.view.MotionEvent e) {
-            if (e.getPointerCount() < 2 || pinchStartSpan <= 1f) return;
-            final float span = Math.max(1f, twoFingerSpan(e));
-            final float want = Math.max(0.2f, Math.min(16f, pinchStartZoom * span / pinchStartSpan));
-            // Keep the point between the fingers under the fingers.
-            final float cx = (e.getX(0) + e.getX(1)) / 2f;
-            final float cy = (e.getY(0) + e.getY(1)) / 2f;
-            final float k = want / Math.max(1e-4f, pinchStartZoom);
-            panX = (pinchStartPanX - (pinchStartCx - getWidth() / 2f)) * k + (cx - getWidth() / 2f);
-            panY = (pinchStartPanY - (pinchStartCy - getHeight() / 2f)) * k + (cy - getHeight() / 2f);
-            zoom = want;
-            if (zoom <= 1.005f) { panX = 0f; panY = 0f; }
-            clampPan();
-            invalidate();
-        }
-
-        private void endPinch() {
-            if (!pinching) return;
-            pinching = false;
-            pinchStartSpan = 0f;
-        }
-
-        private float twoFingerSpan(android.view.MotionEvent e) {
-            return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
-        }
-
-        void setBefore(Bitmap b) { before = b; invalidate(); }
-        /** True while the canvas shows 原图 (a blend of the two: `after` may be
-         *  the glow copy of it, so "after == null" alone is not the question). */
-        private boolean standIn;
-        void setStandIn(boolean on) {
-            if (standIn == on) return;
-            standIn = on;
-            invalidate();
-        }
-        void setAfter(Bitmap b) {
-            sdrAfter = b;
-            after = b;
-            standIn = false;          // a developed frame just landed
-            // The frame that just landed already carries the turn.
-            if (quarterDir != 0 || flipAxis != 0) {
-                quarterDir = 0;
-                flipAxis = 0;
-                turnT = 0f;
-                if (turnAnim != null) { turnAnim.cancel(); turnAnim = null; }
-            }
-            invalidate();
-            // **One hook, every path.** Nine callers set this (render, live,
-            // fotufilm's rebate, the export's restore, ...); asking each of them
-            // for an HDR copy is how one of them ends up without it.
-            if (afterWatcher != null && b != null) afterWatcher.accept(b);
-        }
-
-        boolean isSplitMode() { return splitMode; }
-
-        float zoomLevel() { return zoom; }
-        float panXLevel() { return panX; }
-        float panYLevel() { return panY; }
-
-        /** Set the view outright; the caller has already worked out the pan. */
-        void setView(float z, float px, float py) {
-            zoom = Math.max(0.2f, Math.min(16f, z));
-            panX = px;
-            panY = py;
-            if (zoom <= 1.005f) { panX = 0f; panY = 0f; }
-            clampPan();
-            invalidate();
-        }
-
-        void setSplitMode(boolean on) {
-            splitMode = on;
-            if (!on) split = 0f;
-            invalidate();
-        }
-
-        void clear() {
-            before = null;
-            after = null;
-            holding = false;
-            dragging = false;
-            split = 0f;
-            splitMode = false;
-            zoom = 1f;
-            panX = 0f;
-            panY = 0f;
-            rotatingNow = false;
-            gridWake = 0f;
-            quarterDir = 0;
-            flipAxis = 0;
-            turnT = 0f;
-            invalidate();
-        }
-
-        @Override protected void onDraw(android.graphics.Canvas canvas) {
-            final Bitmap base = after != null ? after : before;
-            if (base == null) return;
-            drawFit(canvas, base);
-            drawGrid(canvas);
-            if (before == null) {
-                if (rotateMode) drawCropFrame(canvas);
-                return;
-            }
-            if (after == null || standIn) {
-                // 原图: the untouched decode. Say which side of the darkroom
-                // this is -- the shelf card behind the panel already reads
-                // 原图, and a frame that has never been developed looks like a
-                // failed render without a word on it.
-                drawTag(canvas, "冲印前",
-                        Math.min(dst.right, getWidth()) - density * 10f,
-                        Math.max(dst.top, 0f) + density * 10f, true);
-                if (rotateMode) drawCropFrame(canvas);
-                return;
-            }
-            if (holding) {
-                drawFit(canvas, before);
-                drawTag(canvas, "冲印前",
-                        Math.min(dst.right, getWidth()) - density * 10f,
-                        Math.max(dst.top, 0f) + density * 10f, true);
-            } else if (split > 0f) {
-                final float x = split * getWidth();
-                canvas.save();
-                canvas.clipRect(0f, 0f, x, getHeight());
-                drawFit(canvas, before);
-                canvas.restore();
-                drawDivider(canvas, x);
-                // **The two halves have always been 原图 left / 成片 right**,
-                // and nothing on the picture said so. The plates sit either
-                // side of the handle, at the top of the frame, so they follow
-                // the divider instead of hiding under the corner HUDs.
-                final float ty = Math.max(dst.top, 0f) + density * 10f;
-                drawTag(canvas, "冲印前", x - density * 16f, ty, true);
-                drawTag(canvas, "冲印后", x + density * 16f, ty, false);
-            }
-            if (rotateMode) drawCropFrame(canvas);
-        }
-
-        /** The typeface the two tags are drawn with: the page's own CJK face,
-         *  handed in by the activity (`tfHan` is not static). */
-        private android.graphics.Typeface tagFace;
-        void setTagFace(android.graphics.Typeface t) { tagFace = t; }
-
-        /**
-         * **Which side of the print you are looking at.**
-         *
-         * <p>The split has always drawn the source left of the hairline and
-         * the finished print right of it, and nothing said so: on a low
-         * contrast scene the two halves read as one picture with a seam. Two
-         * small plates, in the same card language as the 实况 badge, name them.
-         */
-        private void drawTag(android.graphics.Canvas canvas, String text,
-                             float anchorX, float top, boolean rightAligned) {
-            if (text == null || text.isEmpty()) return;
-            text = Lang.t(text);           // 冲印前 / 冲印后 are drawn, not set
-            final android.graphics.Paint p = new android.graphics.Paint(
-                    android.graphics.Paint.ANTI_ALIAS_FLAG);
-            p.setTypeface(tagFace != null ? tagFace : android.graphics.Typeface.DEFAULT_BOLD);
-            p.setTextSize(density * 8.5f);
-            final float padX = density * 7f, padY = density * 3.5f;
-            final float w = p.measureText(text) + padX * 2f;
-            final float h = p.getTextSize() + padY * 2f;
-            final float want = rightAligned ? anchorX - w : anchorX;
-            // **Inside the view, always.** The divider can be dragged to within
-            // a hair of either edge, and a plate half off the glass reads as a
-            // rendering fault.
-            final float x = Math.max(density * 4f,
-                    Math.min(want, getWidth() - w - density * 4f));
-            final android.graphics.RectF box = new android.graphics.RectF(x, top, x + w, top + h);
-            final float r = density * 3f;
-            p.setStyle(android.graphics.Paint.Style.FILL);
-            p.setColor(0xCC141414);
-            canvas.drawRoundRect(box, r, r, p);
-            p.setStyle(android.graphics.Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, density));
-            p.setColor(0x59F6F3EA);
-            canvas.drawRoundRect(box, r, r, p);
-            p.setStyle(android.graphics.Paint.Style.FILL);
-            p.setColor(0xFFF6F3EA);
-            p.setTextAlign(android.graphics.Paint.Align.CENTER);
-            canvas.drawText(text, box.centerX(),
-                    box.centerY() - (p.descent() + p.ascent()) / 2f, p);
-        }
-
-        /**
-         * **The crop frame, drawn over the picture that overflows it.**
-         *
-         * <p>Two passes, like the grid: a dark halo then a white hairline, so
-         * the frame survives a white dress and a black suit without a shadow
-         * layer. The corner brackets are the part that reads at a glance --
-         * they say "this rectangle, not the picture's own edge".
-         */
-        private void drawCropFrame(android.graphics.Canvas canvas) {
-            if (dst.width() <= 0f || dst.height() <= 0f) return;
-            final android.graphics.Paint p = new android.graphics.Paint(
-                    android.graphics.Paint.ANTI_ALIAS_FLAG);
-            p.setStyle(android.graphics.Paint.Style.STROKE);
-            p.setStrokeCap(android.graphics.Paint.Cap.SQUARE);
-            // A shadow, then a hairline: the frame survives a white dress and a
-            // black suit without a shadow layer.
-            p.setColor(0x59000000);
-            p.setStrokeWidth(Math.max(2f, density * 2.2f));
-            canvas.drawRect(dst, p);
-            p.setColor(0xE6FFFFFF);
-            p.setStrokeWidth(Math.max(1f, density));
-            canvas.drawRect(dst, p);
-        }
-
-        /** dp inside the view, where the outer `dp()` is not in scope. */
-        private float dpC(float v) { return v * density; }
-
-        /** The rectangle the picture occupies on screen, for overlays. */
-        android.graphics.RectF imageRect() { return new android.graphics.RectF(dst); }
-
-        /** **A grid you can level a horizon against.** Drawn inside the picture
-         *  rectangle, so it follows zoom and pan for free. */
-        void setGrid(int mode) {
-            if (gridMode == mode) return;
-            gridMode = mode;
-            invalidate();
-        }
-
-        /**
-         * **A grid you can level against, and it knows when it is being used.**
-         *
-         * <p>One alpha with two states: at rest a whisper of thirds (a composing
-         * aid), and while a finger is moving a six-by-six calibration lattice
-         * with a heavier centre cross -- dense enough to put a building edge
-         * against, faint enough not to become the picture's own texture. It
-         * fades in over 160 ms and is put to sleep 300 ms after the finger
-         * leaves (see `setRotating`).
-         */
-        private void drawGrid(android.graphics.Canvas canvas) {
-            if (gridMode == 0 || dst.width() <= 0f || dst.height() <= 0f) return;
-            final float l = dst.left, t = dst.top, r = dst.right, b = dst.bottom;
-            final float hair = Math.max(1f, density * 0.75f);
-            final float wake = gridWake;
-            for (int pass = 0; pass < 2; ++pass) {
-                final android.graphics.Paint p = pass == 0 ? gridHalo : gridInk;
-                p.setStyle(android.graphics.Paint.Style.STROKE);
-                p.setColor(pass == 0 ? 0x000000 : 0xFFFFFF);
-                p.setStrokeWidth(pass == 0 ? hair * 3f : hair);
-                for (int i = 1; i < 6; ++i) {
-                    final boolean third = (i == 2 || i == 4);
-                    final boolean centre = (i == 3);
-                    float a = third ? 0.30f * (1f - 0.45f * wake) : 0.52f * wake;
-                    if (centre) a += 0.22f * wake;
-                    if (a < 0.012f) continue;
-                    p.setAlpha(Math.min(255, Math.round(a * (pass == 0 ? 120f : 255f))));
-                    final float x = l + (r - l) * i / 6f;
-                    final float y = t + (b - t) * i / 6f;
-                    canvas.drawLine(x, t, x, b, p);
-                    canvas.drawLine(l, y, r, y, p);
-                }
-            }
-        }
-
-        private void drawFit(android.graphics.Canvas canvas, Bitmap bmp) {
-            final float vw = getWidth(), vh = getHeight();
-            if (vw <= 0 || vh <= 0 || bmp.getWidth() == 0) return;
-            // **Fit, never cover, at rest.** 「不要裁切」: the picture fills the
-            // canvas by its *width* and is allowed to run past the panel's top
-            // edge; a cover scale would crop the frame, and a crop that changes
-            // when a panel opens is exactly the thing that was wrong. Only the
-            // rotate page stands back, so the corners it throws away are on
-            // screen at all.
-            computeFit(vw, vh);
-            final float fill = Math.min(fitW / bmp.getWidth(), fitH / bmp.getHeight());
-            final float scale = fill * zoom * (rotateMode ? ROTATE_SHRINK : 1f);
-            final float w = bmp.getWidth() * scale, h = bmp.getHeight() * scale;
-            final float left = (fitL + fitR) / 2f - w / 2f + panX;
-            final float top = pictureTop(h) + panY;
-            dst.set(left, top, left + w, top + h);
-
-            // **A quarter turn or a flip is watched.** The picture and its frame
-            // move together for 240 ms; the last pose is held until the frame
-            // that already carries it lands (`setAfter`).
-            if (turnT > 0f && (quarterDir != 0 || flipAxis != 0)) {
-                drawTurn(canvas, bmp);
-                return;
-            }
-            if (previewRotation == 0f) {
-                canvas.drawBitmap(bmp, null, dst, paint);
-                return;
-            }
-            // **The picture grows as it turns, and the frame stays put.** A
-            // rectangle turned inside its own rectangle leaves four empty
-            // triangles; every editor answers by growing the picture until it
-            // covers the frame again. The engine does the same arithmetic on
-            // the same numbers (`resolve_geometry_frame`, the `cover` term),
-            // which is what makes the last frame of the drag and the first
-            // frame of the render the same picture.
-            final float grow = scale * coverScale(bmp.getWidth(), bmp.getHeight(), previewRotation);
-            final float gw = bmp.getWidth() * grow, gh = bmp.getHeight() * grow;
-            final float cx = dst.centerX(), cy = dst.centerY();
-            frameRect.set(cx - gw / 2f, cy - gh / 2f, cx + gw / 2f, cy + gh / 2f);
-            final int save = canvas.save();
-            canvas.rotate(previewRotation, cx, cy);
-            canvas.drawBitmap(bmp, null, frameRect, paint);
-            canvas.restoreToCount(save);
-            // What is outside the frame is on its way out: dimmed, not hidden.
-            drawRotMask(canvas);
-        }
-
-        /**
-         * **How much the picture has to grow so a turned frame is still full.**
-         *
-         * <p>The bbox of the turned rectangle over the rectangle itself, taken
-         * on the axis that needs more: 1.65x at 45 degrees on a 3:4 frame, and
-         * exactly 1 at rest, where the whole path is skipped.
-         */
-        /**
-         * **The band the picture lives in: under the top bar, above the panel.**
-         *
-         * <p>Set by the editor whenever the canvas column changes size. The
-         * picture is centred in it when it fits and pinned to its top when it
-         * does not -- the rule Lightroom uses, and the reason a 3:4 frame at
-         * full width starts right under the bar instead of leaving a gap above
-         * it. `0` means "the whole view".
-         */
-        private int anchorTop, anchorBottom;
-
-        void setAnchor(int top, int bottom) {
-            top = Math.max(0, top);
-            if (top == anchorTop && bottom == anchorBottom) return;
-            anchorTop = top;
-            anchorBottom = bottom;
-            invalidate();
-        }
-
-        /**
-         * **Where the picture's own area starts, under the bar.**
-         *
-         * <p>The chart of the bar sits over the canvas, so a portrait frame at
-         * rest begins under it. Composing has to measure its safe margin from
-         * the first pixel the user can see, not from the top of the stage --
-         * otherwise the top of the crop frame lands behind the wordmark, which
-         * is exactly the corner that could not be grabbed.
-         */
-        private int safeTopPx;
-
-        void setSafeTop(int px) {
-            px = Math.max(0, px);
-            if (px == safeTopPx) return;
-            safeTopPx = px;
-            invalidate();
-        }
-
-        /** The picture's top edge, for a picture `h` px tall. */
-        private float pictureTop(float h) {
-            // The band is already inset by `computeFit`: `fitT` / `fitB` are
-            // where the picture may sit *this frame*, safe margin included.
-            if (h <= fitB - fitT) return fitT + (fitB - fitT - h) / 2f;
-            return fitT;
-        }
-
-        /**
-         * The box the picture is fitted into, for the current inset.
-         *
-         * <p>At rest this is exactly what the old code did -- the whole view,
-         * with the picture allowed to run under the panel -- because a tall
-         * picture filling the frame by its width is the preview, not a crop.
-         * While composing it becomes the band between the bars, pulled in by
-         * the safe margin, so the whole photograph (and with it the crop frame)
-         * is inside the reachable part of the glass.
-         */
-        private void computeFit(float vw, float vh) {
-            final float ix = cropInset * density * COMPOSE_INSET_X_DP;
-            final float iy = cropInset * density * COMPOSE_INSET_Y_DP;
-            // While composing the band starts under the top bar: its safe
-            // margin is measured from the first visible row, not from y = 0.
-            final float a = anchorTop
-                    + cropInset * Math.max(0, safeTopPx - anchorTop);
-            final float b = anchorBottom > a ? Math.min(anchorBottom, vh) : vh;
-            fitL = ix;
-            fitR = Math.max(fitL + 1f, vw - ix);
-            fitT = a + iy;
-            fitB = Math.max(fitT + 1f, b - iy);
-            fitW = fitR - fitL;
-            fitH = Math.max(1f, vh + cropInset * ((b - a) - vh) - 2f * iy);
-        }
-
-        /** In / out of the composition's safe margin, 280 ms, no overshoot. */
-        void setComposeInset(boolean on) {
-            final float to = on ? 1f : 0f;
-            final android.animation.ValueAnimator running = insetAnim;
-            insetAnim = null;
-            if (running != null) running.cancel();
-            if (Math.abs(cropInset - to) < 0.001f) {
-                cropInset = to;
-                clampPan();
-                invalidate();
-                return;
-            }
-            final float from = cropInset;
-            final android.animation.ValueAnimator a =
-                    android.animation.ValueAnimator.ofFloat(from, to);
-            a.setDuration(Math.max(160L, Math.round(280f * Math.abs(to - from))));
-            a.setInterpolator(xfEase());
-            a.addUpdateListener(v -> {
-                cropInset = (float) v.getAnimatedValue();
-                clampPan();
-                invalidate();
-            });
-            a.addListener(new android.animation.AnimatorListenerAdapter() {
-                @Override public void onAnimationEnd(android.animation.Animator v) {
-                    if (insetAnim == v) insetAnim = null;
-                    cropInset = to;
-                    clampPan();
-                    invalidate();
-                }
-            });
-            insetAnim = a;
-            a.start();
-        }
-
-        private float coverScale(float w, float h, float deg) {
-            if (w <= 0f || h <= 0f) return 1f;
-            final double a = Math.toRadians(deg);
-            final double c = Math.abs(Math.cos(a)), s = Math.abs(Math.sin(a));
-            return (float) Math.max(c + s * (h / w), c + s * (w / h));
-        }
-
-        /** Keep the picture from being dragged off its own frame. */
-        private void clampPan() {
-            final Bitmap base = after != null ? after : before;
-            if (base == null || base.getWidth() == 0) return;
-            final float vw = getWidth(), vh = getHeight();
-            if (vw <= 0 || vh <= 0) return;
-            computeFit(vw, vh);
-            final float scale = Math.min(fitW / base.getWidth(), fitH / base.getHeight()) * zoom;
-            final float w = base.getWidth() * scale, h = base.getHeight() * scale;
-            final float maxX = Math.max(0f, (w - fitW) / 2f);
-            final float maxY = Math.max(0f, (h - fitH) / 2f);
-            panX = Math.max(-maxX, Math.min(maxX, panX));
-            panY = Math.max(-maxY, Math.min(maxY, panY));
-        }
-
-        private float span(android.view.MotionEvent e) {
-            return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
-        }
-
-        /** Back to fit. Double-tap, or call it when a frame is replaced. */
-        void resetView() {
-            zoom = 1f; panX = 0f; panY = 0f;
-            invalidate();
-        }
-
-        private void drawDivider(android.graphics.Canvas canvas, float x) {
-            final float r = 6f * density, cy = getHeight() / 2f;
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            paint.setColor(0xB3F1F1EE);
-            canvas.drawRect(x - 0.5f, 0f, x + 0.5f, getHeight(), paint);
-            paint.setColor(0xFFF1F1EE);
-            canvas.drawRect(x - r, cy - r, x + r, cy + r, paint);
-            paint.setStyle(android.graphics.Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, density));
-            paint.setColor(darkTheme ? 0xFFFFFFFF : 0xFF1C2AA5);
-            canvas.drawRect(x - r, cy - r, x + r, cy + r, paint);
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-        }
-
-        @Override public boolean onTouchEvent(android.view.MotionEvent e) {
-            // Zooming only needs *a* picture; the before/after divider needs
-            // both, and says so where it uses them.
-            if (after == null && before == null) return false;
-
-            final int action = e.getActionMasked();
-
-            // **The second finger starts the pinch immediately.** No slop, no
-            // minimum span: two fingers on the glass is the whole condition.
-            if (action == android.view.MotionEvent.ACTION_POINTER_DOWN
-                    && e.getPointerCount() >= 2) {
-                beginPinch(e);
-                try { DebugSink.text("zoom", "pinch begin span=" + Math.round(pinchStartSpan)); }
-                catch (Throwable ignored) { }
-                return true;
-            }
-            if (pinching) {
-                if (action == android.view.MotionEvent.ACTION_MOVE) {
-                    updatePinch(e);
-                    return true;
-                }
-                if (action == android.view.MotionEvent.ACTION_POINTER_UP) {
-                    endPinch();
-                    try { DebugSink.text("zoom", "pinch end at " + String.format(java.util.Locale.US, "%.2f", zoom)); }
-                    catch (Throwable ignored) { }
-                    return true;
-                }
-                if (action == android.view.MotionEvent.ACTION_UP
-                        || action == android.view.MotionEvent.ACTION_CANCEL) {
-                    endPinch();
-                    lastTapMs = 0;
-                    return true;
-                }
-                return true;
-            }
-
-            // **One finger turns the picture while the rotate page is open.**
-            // Two fingers still zoom: `beginPinch` ran above and set
-            // `pinching`, which this branch never sees.
-            if (rotateMode && e.getPointerCount() == 1) {
-                switch (action) {
-                    case android.view.MotionEvent.ACTION_DOWN: {
-                        final long now = android.os.SystemClock.uptimeMillis();
-                        // 420 ms, not 320: a deliberate double tap on a phone lands 150-400 ms
-                        // apart, and the old window turned the slower half of them into two
-                        // separate touches (the second of which armed another double tap).
-                        if (now - lastTapMs < 420L) {
-                            rotLast = Float.NaN;
-                            previewRotation = 0f;
-                            if (rotateSink != null) rotateSink.onRotateReset();
-                            lastTapMs = 0L;
-                            invalidate();
-                            return true;
-                        }
-                        lastTapMs = now;
-                        rotTotal = 0f;
-                        rotMoved = false;
-                        rotDownX = e.getX();
-                        rotDownY = e.getY();
-                        rotLast = angleAboutPicture(e.getX(), e.getY());
-                        if (rotateSink != null) rotateSink.onRotateStart();
-                        return true;
-                    }
-                    case android.view.MotionEvent.ACTION_MOVE: {
-                        if (Float.isNaN(rotLast)) return true;
-                        if (!rotMoved) {
-                            if (Math.hypot(e.getX() - rotDownX, e.getY() - rotDownY) <= dpC(6)) return true;
-                            rotMoved = true;
-                        }
-                        final float cur = angleAboutPicture(e.getX(), e.getY());
-                        float d = cur - rotLast;
-                        while (d > 180f) d -= 360f;
-                        while (d < -180f) d += 360f;
-                        rotLast = cur;
-                        // Damped: see `rotationGain`. The accumulator still
-                        // integrates the finger's own sweep, so a drag that
-                        // wanders in and out of the middle has no seam.
-                        rotTotal += d * rotationGain(e.getX(), e.getY());
-                        if (rotateSink != null) {
-                            // The host owns the limit and the preview angle: the
-                            // committed angle may already be 10°, so ±45 has to
-                            // be applied against *that*, not against this drag.
-                            rotateSink.onRotateDelta(rotTotal);
-                        } else {
-                            previewRotation = rotTotal;
-                            invalidate();
-                        }
-                        return true;
-                    }
-                    case android.view.MotionEvent.ACTION_UP:
-                    case android.view.MotionEvent.ACTION_CANCEL: {
-                        if (Float.isNaN(rotLast)) { lastTapMs = 0L; return true; }
-                        rotLast = Float.NaN;
-                        // **A tap is not a drag of zero degrees.** Committing
-                        // one ran a full render for merely touching the picture,
-                        // so the second tap of a double tap arrived seconds
-                        // later and the gesture could never be recognised --
-                        // "构图界面旋转功能，双击无法归零". Worse, the old code
-                        // cleared `lastTapMs` here to stop a released drag
-                        // counting as half a double tap, which made the 320 ms
-                        // test in ACTION_DOWN unreachable by construction.
-                        //
-                        // Now a gesture that never left the slop commits
-                        // nothing and *arms* the double tap instead.
-                        if (!rotMoved) {
-                            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP)
-                                lastTapMs = android.os.SystemClock.uptimeMillis();
-                            return true;
-                        }
-                        lastTapMs = 0L;
-                        if (rotateSink != null) rotateSink.onRotateCommit(rotTotal);
-                        return true;
-                    }
-                    default:
-                        break;
-                }
-            }
-
-            switch (action) {
-                case android.view.MotionEvent.ACTION_DOWN:
-                    downX = e.getX();
-                    downY = e.getY();
-                    dragging = false;
-                    holding = false;
-                    panning = false;
-                    // **A finger that rests on the picture plays the clip.**
-                    // Compare stays on its pill; this timer was free.
-                    if (longPress != null) handler.postDelayed(armLongPress, 460L);
-                    return true;
-                case android.view.MotionEvent.ACTION_POINTER_DOWN:
-                case android.view.MotionEvent.ACTION_POINTER_UP:
-                    return true;
-                case android.view.MotionEvent.ACTION_MOVE:
-                    // **The divider only moves while its pill is lit.**
-                    if (splitMode) {
-                        if (before == null || after == null) return true;
-                        if (!dragging) {
-                            if (Math.abs(e.getX() - downX) < slop && Math.abs(e.getY() - downY) < slop) return true;
-                            dragging = true;
-                            handler.removeCallbacks(press);
-                            handler.removeCallbacks(armLongPress);
-                        }
-                        split = Math.max(0.02f, Math.min(0.98f, e.getX() / Math.max(1, getWidth())));
-                        invalidate();
-                        return true;
-                    }
-                    // **One finger pans only once there is something to pan.**
-                    if (zoom > 1.01f) {
-                        if (!panning) {
-                            if (Math.abs(e.getX() - downX) < slop && Math.abs(e.getY() - downY) < slop) return true;
-                            panning = true;
-                            handler.removeCallbacks(press);
-                            handler.removeCallbacks(armLongPress);
-                        }
-                        panX += e.getX() - downX;
-                        panY += e.getY() - downY;
-                        downX = e.getX();
-                        downY = e.getY();
-                        clampPan();
-                        invalidate();
-                        return true;
-                    }
-                    return true;
-                case android.view.MotionEvent.ACTION_UP: {
-                    handler.removeCallbacks(press);
-                    handler.removeCallbacks(armLongPress);
-                    final long now = android.os.SystemClock.uptimeMillis();
-                    if (!splitMode && !dragging && !panning && !holding && split == 0f && now - lastTapMs < 320) {
-                        resetView();
-                        lastTapMs = 0;
-                    } else {
-                        lastTapMs = (dragging || panning || holding) ? 0 : now;
-                    }
-                    if (holding) {
-                        holding = false;
-                        invalidate();
-                    } else if (!dragging && split > 0f) {
-                        // A tap closes it: the divider is a gesture, not a mode.
-                        split = 0f;
-                        invalidate();
-                    }
-                    dragging = false;
-                    panning = false;
-                    return true;
-                }
-                case android.view.MotionEvent.ACTION_CANCEL:
-                    handler.removeCallbacks(press);
-                    handler.removeCallbacks(armLongPress);
-                    holding = false;
-                    dragging = false;
-                    panning = false;
-                    invalidate();
-                    return true;
-                default:
-                    return super.onTouchEvent(e);
-            }
-        }
-    }
 
     /** .frame-guides: a 9 % inset rule, a centre cross, four corner marks. */
     private static class GuideView extends View {
@@ -34857,19 +33620,24 @@ public class MainActivity extends Activity {
             histogramOn = on;
             getSharedPreferences("ui", MODE_PRIVATE).edit()
                     .putBoolean("histogram", on).apply();
-            if (histogram != null) histogram.setVisibility(on ? View.VISIBLE : View.GONE);
+            if (histogram != null) {
+                histogram.setVisibility(on ? View.VISIBLE : View.GONE);
+                if (on) applyHistogramLayout(false);
+            }
         }));
         settingsRule();
         settingsAdd(settingsRow("HDR 屏幕预览", hdrDetailLine(), null, true,
                 this::showHdrSheet));
-        settingsRule();
-        settingsAdd(settingsSwitch("原图提亮", "对比原图时自动抬亮暗部；关闭则展示线性解码原貌",
-                rawAutoBright, on -> {
-                    rawAutoBright = on;
-                    getSharedPreferences("ui", MODE_PRIVATE).edit()
-                            .putBoolean("raw_auto_bright", on).apply();
-                    refreshOriginalView();
-                }));
+        if (ENABLE_AUTO_EXPOSURE_UI) {
+            settingsRule();
+            settingsAdd(settingsSwitch("原图提亮", "对比原图时自动抬亮暗部；关闭则展示线性解码原貌",
+                    rawAutoBright, on -> {
+                        rawAutoBright = on;
+                        getSharedPreferences("ui", MODE_PRIVATE).edit()
+                                .putBoolean("raw_auto_bright", on).apply();
+                        refreshOriginalView();
+                    }));
+        }
 
         settingsGroup("工作区与预设 \u00b7 WORKSPACE");
         settingsAdd(settingsSwitch("同名 JPG 的位置",
@@ -34915,10 +33683,12 @@ public class MainActivity extends Activity {
                 .apply();
         if (lrBottomBar != null) lrBottomBar.refreshTheme();
         if (lrSubBar != null) lrSubBar.refreshTheme();
+        if (lrFilmBrowser != null) lrFilmBrowser.refreshTheme();
         if (lrLibrary != null) lrLibrary.refreshTheme();
         if (localSpotOverlay != null) localSpotOverlay.invalidate();
         invalidateDialBars(uiRoot);
         refreshComparePill();
+        refreshOpticsModeBar();
         if (settingsOpen) fillSettings();
     }
 
@@ -35840,13 +34610,15 @@ public class MainActivity extends Activity {
         // A pick from ＋ is a new photograph, never a chip coming back.
         reopenToOriginal = false;
         boolean persisted = false;
-        try {
-            getContentResolver().takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            persisted = true;
-        } catch (Throwable ignored) {
-            // The provider declined. Expected for GET_CONTENT and for the
-            // ColorOS file manager; not an error the user should see.
+        if (!isTransientPickerUri(uri)) {
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                persisted = hasPersistedReadGrant(uri);
+            } catch (Throwable ignored) {
+                // The provider declined. Expected for GET_CONTENT and for the
+                // ColorOS file manager; not an error the user should see.
+            }
         }
         if (persisted) {
             enterEditorFromLibrary();
@@ -35877,7 +34649,9 @@ public class MainActivity extends Activity {
             final java.io.File dir = new java.io.File(getFilesDir(), "import");
             if (!dir.isDirectory() && !dir.mkdirs()) return null;
             final java.io.File dst = new java.io.File(dir,
-                    System.currentTimeMillis() + "_" + (name == null ? "photo" : name));
+                    System.currentTimeMillis() + "_"
+                    + String.format(java.util.Locale.US, "%08x", src.toString().hashCode())
+                    + "_" + (name == null ? "photo" : name));
             try (InputStream in = getContentResolver().openInputStream(src);
                  java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
                 if (in == null) return null;
@@ -35924,9 +34698,44 @@ public class MainActivity extends Activity {
         }, "import-repair").start();
     }
 
+    private static boolean isTransientPickerUri(Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())) return false;
+        final String auth = uri.getAuthority();
+        final String path = uri.getPath();
+        if (auth != null && auth.toLowerCase(java.util.Locale.US).contains("photopicker")) {
+            return true;
+        }
+        if (path != null) {
+            final String lp = path.toLowerCase(java.util.Locale.US);
+            if (lp.contains("/picker/") || lp.contains("/picker_get_content/")) return true;
+        }
+        return false;
+    }
+
+    private boolean hasPersistedReadGrant(Uri uri) {
+        if (uri == null) return false;
+        if ("file".equals(uri.getScheme())) return true;
+        try {
+            final String target = uri.toString();
+            for (android.content.UriPermission p : getContentResolver().getPersistedUriPermissions()) {
+                if (p != null && p.isReadPermission() && p.getUri() != null
+                        && target.equals(p.getUri().toString())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
     /** Can this URI still be opened? A restored frame's grant may be gone. */
     private boolean canReadUri(Uri uri) {
         if (uri == null) return false;
+        if ("file".equals(uri.getScheme())) {
+            final String p = uri.getPath();
+            if (p == null) return false;
+            final java.io.File f = new java.io.File(p);
+            return f.isFile() && f.canRead();
+        }
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             return in != null;
         } catch (Throwable t) {
@@ -36031,6 +34840,12 @@ public class MainActivity extends Activity {
         // whose switch belonged to the frame before it.
         CrashTrail.mark(this, "import:page");
         if (activeTabIndex == 5 && edgePageIndex < 0) openEdgePage(0);
+        if (reopenIndex >= 0 && reopenIndex < frames.size()) {
+            final Frame reopenTarget = frames.get(reopenIndex);
+            if (!canReadUri(uri) && tryHealFrameUri(reopenTarget)) {
+                uri = reopenTarget.uri;
+            }
+        }
         // A frame the strip remembers but the system will not open any more:
         // say so in one sentence instead of letting a SecurityException be
         // classified as [E-9000] 未归类.
@@ -36064,21 +34879,40 @@ public class MainActivity extends Activity {
             return;
         }
         CrashTrail.mark(this, "import:canread");
+        // **The frame on screen keeps what was done to it.** Save BEFORE
+        // changing `sourceUri` or `wbUserMul` so `editorHasLoadedCurrentFrame()`
+        // still matches the outgoing photograph.
+        if (reopenIndex != currentFrame) saveLookIntoFrames();
+        frameLoading = true;
+        stopPrefetch();
+        synchronized (renderMutex) {
+            if (session != null) { session.close(); session = null; }
+        }
+        beforeBitmap = null;
+        lastRenderedBitmap = null;
+        lastFotuPlain = null;
+        rawFilePath = null;
+        fotuSourcePath = null;
+        fotuSourcePathFor = null;
+        fotuSourceDead = null;
+        ++fotuGeneration;
+        fotuPending = false;
+        opticsPreview.clearCache();
+        clearShelfCache();
+        prefetchRetries = 0;
+        if (compare != null) compare.clear();
+        refreshComparePill();
+        editorFrameLoaded = false;
+        resetOpticsDraftState();
         sourceUri = uri;
         // A different file means a different sensor balance; the previous
         // frame's gains must not be handed to it.
         wbUserMul = null;
-        // The frame's own look, stated before any session is built: a chip
-        // returns to a photograph *and* to what was done to it; a pick from ＋
-        // starts with no film at all.
-        // **The frame on screen keeps what was done to it.** An import does
-        // not go through `reopenFrame`, which is the only other place that
-        // folds the editor's fields back into its Frame -- so the last edits
-        // made before a ＋ lived only in memory until the 1.2 s debounce, and
-        // a kill in that window lost them.
-        if (reopenIndex != currentFrame) saveLookIntoFrames();
         if (reopenIndex >= 0 && reopenIndex < frames.size()) {
             applyLook(frames.get(reopenIndex).look);
+            syncDecodedWbFromCurrent();
+            currentFrame = reopenIndex;
+            editorFrameLoaded = true;
         } else {
             // **A reopen with no frame to reopen is a new photograph.** This
             // used to leave the global fields untouched when the index was
@@ -36087,6 +34921,7 @@ public class MainActivity extends Activity {
             // as "重新导入一张还是黑灰", gone after a restart for the obvious
             // reason.
             applyLook(defaultLook());
+            syncDecodedWbFromCurrent();
         }
         if (reopenIndex < 0) {
             // **Belt to `applyLook`'s braces.** `defaultLook()` already says
@@ -36121,6 +34956,7 @@ public class MainActivity extends Activity {
             final String[] knownButUnsupported = {".heic.raw", ".iiq", ".mos"};
             for (String ext : knownButUnsupported) {
                 if (lower.endsWith(ext)) {
+                    frameLoading = false;
                     hideBusy();
                     try { DebugSink.text("import-skip", "extension " + ext + " " + uri); }
                     catch (Throwable ignored) { }
@@ -36158,6 +34994,7 @@ public class MainActivity extends Activity {
                         // 加载」 had no evidence at all.
                         try { DebugSink.text("import-skip", "budget " + full[0] + "x" + full[1]
                                 + " cap " + cap + " " + uri); } catch (Throwable ignored) { }
+                        frameLoading = false;
                         showImportBudgetDialog(uri, full[0], full[1], cap, reopenIndex);
                         return;
                     }
@@ -36285,6 +35122,7 @@ public class MainActivity extends Activity {
                         });
                 // The decode ran and gave nothing back; the plate does not owe
                 // the user a reason to stare at it.
+                frameLoading = false;
                 hideBusy();
                 return;
             }
@@ -36454,6 +35292,7 @@ public class MainActivity extends Activity {
                 shelfEngine = "";
                 engineNudge = false;
             }
+            frameLoading = false;
             refreshEngineSwitch();
             rebuildFilmCards();
             final boolean stayOnOriginal = reopenToOriginal;
@@ -36491,12 +35330,15 @@ public class MainActivity extends Activity {
                 refreshPanelLocks();
                 // 同一个理由的第二件事：现在有画面了，开着的辉光要落到它上面。
                 refreshGlowForCurrentView();
+                if (beforeBitmap != null && !snapshotOpticsParams().isNeutral()) requestOpticsDraftPreview(false);
+                refreshOpticsModeBar();
             }
             // **The queue gets one more chance, after the UI has settled.** The
             // call above declines while a render still holds `rendering`; this
             // is what turns that into a kick instead of a shelf of loaders.
             uiHandler.postDelayed(this::ensureShelfQueue, 600);
         } catch (Throwable t) {
+            frameLoading = false;
             hideBusy();
             lastImportError = describeImportFailure(t);
             showErrorDialog("导入失败", lastImportError);
@@ -36945,6 +35787,7 @@ public class MainActivity extends Activity {
             // for a while; this one had not.
             CrashTrail.markNow(this, "import:path " + (filePath == null ? "(null)" : "ok"));
             if (filePath == null) {
+                frameLoading = false;
                 showInAppToast("无法获取RAW文件路径");
                 return;
             }
@@ -36960,6 +35803,7 @@ public class MainActivity extends Activity {
                     final long area = (long) dims[0] * (long) dims[1];
                     final int cap = maxImportPixels();
                     if (area > cap || Math.max(dims[0], dims[1]) > IMPORT_LONG_EDGE) {
+                        frameLoading = false;
                         statusText.setText("选择导入尺寸");
                         showRawBudgetDialog(uri, dims[0], dims[1], cap, reopenIndex);
                         return;
@@ -37163,10 +36007,14 @@ public class MainActivity extends Activity {
                         // photo that failed to load.
                         try { DebugSink.text("raw-view", "no source frame for the canvas"); }
                         catch (Throwable ignored) { }
-                        runOnUiThread(() -> statusText.setText("RAW 已载入，原图预览未生成"));
+                        runOnUiThread(() -> {
+                            if (importEpoch != renderEpoch) return;
+                            statusText.setText("RAW 已载入，原图预览未生成");
+                        });
                     }
                     if (hasPreview) {
                         runOnUiThread(() -> {
+                            if (importEpoch != renderEpoch) return;
                             beforeBitmap = preview;
                             compare.setBefore(preview);
                             setStage(1, getFileName(uri));
@@ -37222,8 +36070,15 @@ public class MainActivity extends Activity {
                             if (lifted != null) {
                                 final double shownEv = solvedEv;
                                 runOnUiThread(() -> {
+                                    if (importEpoch != renderEpoch) {
+                                        if (!lifted.isRecycled()) lifted.recycle();
+                                        return;
+                                    }
                                     beforeBitmap = lifted;
+                                    opticsPreview.clearCache();
                                     if (compare != null) compare.setBefore(lifted);
+                                    if (filmStock == null && !snapshotOpticsParams().isNeutral()) requestOpticsDraftPreview(false);
+                                    refreshOpticsModeBar();
                                     if (currentFrame >= 0 && currentFrame < frames.size()) {
                                         final Frame frame = frames.get(currentFrame);
                                         try {
@@ -37232,10 +36087,13 @@ public class MainActivity extends Activity {
                                                     tw * lifted.getHeight() / (float) lifted.getWidth()));
                                             frame.thumb = Bitmap.createScaledBitmap(lifted, tw, th, true);
                                             persistThumb(frame);
-                                            persistLibThumb(frame, lifted);
+                                            if (!hasFrameEdited(frame) || stayOnOriginal) {
+                                                persistLibThumb(frame, lifted);
+                                            }
                                         } catch (Throwable ignored) { }
                                         rebuildFrameChips();
                                     }
+                                    rebuildFilmCards();
                                     try {
                                         DebugSink.text("raw-view", "display ev=" + shownEv);
                                     } catch (Throwable ignored) { }
@@ -37244,7 +36102,7 @@ public class MainActivity extends Activity {
                         }
                     }
                     runOnUiThread(() -> {
-                        if (session == null) return;
+                        if (importEpoch != renderEpoch || session == null) return;
                         showingOriginal = true;
                         lastRenderedBitmap = null;
                         setOriginalVisual(true);
@@ -37326,6 +36184,8 @@ public class MainActivity extends Activity {
                     } catch (Throwable ignored) {}
 
                     runOnUiThread(() -> {
+                        if (importEpoch != renderEpoch) return;
+                        frameLoading = false;
                         refreshEdgeFormats();
                         setStep(1);
                         // **No sheet.** The raw arrives at the size it was
@@ -37336,6 +36196,8 @@ public class MainActivity extends Activity {
                                 + " · " + megapixels(w, h) + " MP"
                                 + importSizeNote(w, h));
                         refreshViewPanel();
+                        rebuildFilmCards();
+                        refreshComparePill();
                         // **Render only now.** The frame's real size and the
                         // gates that fit it are both known, so the render the
                         // chip's Look asks for uses this picture's shape.
@@ -37351,6 +36213,8 @@ public class MainActivity extends Activity {
                             if (!batchExportRunning) renderImage();
                         } else if (!batchExportRunning) {
                             startPrefetch();
+                            if (beforeBitmap != null && !snapshotOpticsParams().isNeutral()) requestOpticsDraftPreview(false);
+                            refreshOpticsModeBar();
                         }
                     });
                 } catch (Throwable t) {
@@ -37360,6 +36224,7 @@ public class MainActivity extends Activity {
                     // is (E-1108, a compression this build has no decoder for)
                     // and what to change, and leave the file alone.
                     runOnUiThread(() -> {
+                        if (importEpoch == renderEpoch) frameLoading = false;
                         statusText.setText("RAW加载失败 " + SpkError.shortForm(said));
                         showErrorDialog("RAW 加载失败", said);
                         // **The plate belongs to whoever raised it.** This path
@@ -37372,6 +36237,7 @@ public class MainActivity extends Activity {
                 }
             }).start();
         } catch (Throwable t) {
+            if (importEpoch == renderEpoch) frameLoading = false;
             lastImportError = describeImportFailure(t);
             hideBusy();
             showErrorDialog("RAW 加载失败", lastImportError);
@@ -37556,6 +36422,9 @@ public class MainActivity extends Activity {
         if (uri.getScheme().equals("content")) {
             try {
                 String fileName = getFileName(uri);
+                final String safeName = (fileName == null || fileName.isEmpty()) ? "photo" : fileName;
+                final String cachedName = String.format(java.util.Locale.US, "%08x_%s",
+                        uri.toString().hashCode(), safeName);
                 // **`filesDir`, not `cacheDir`.** The cache directory is the one
                 // place the system is free to delete from under us, and the path
                 // this returns is kept in `rawFilePath` and re-read by every full
@@ -37565,7 +36434,7 @@ public class MainActivity extends Activity {
                 // already uses for the same reason.
                 java.io.File dir = new java.io.File(getFilesDir(), "import");
                 if (!dir.exists() && !dir.mkdirs()) dir = getFilesDir();
-                java.io.File tempFile = new java.io.File(dir, fileName);
+                java.io.File tempFile = new java.io.File(dir, cachedName);
                 // What the provider says the size is, so a short copy is caught
                 // here rather than in libraw's unpack().
                 long expected = -1;
@@ -38118,6 +36987,7 @@ public class MainActivity extends Activity {
     private void scheduleUndo() {
         undoHandler.removeCallbacks(undoPush);
         undoHandler.postDelayed(undoPush, 600);
+        schedulePersist();
     }
 
     /** A render that failed must not enter the undo stack: replaying it would
@@ -38127,7 +36997,7 @@ public class MainActivity extends Activity {
     }
 
     private void pushUndoNow() {
-        if (session == null || filmStock == null) return;
+        if (session == null && beforeBitmap == null) return;
         final String now;
         try { now = lookToJson(captureLook()).toString(); }
         catch (Throwable t) { return; }
@@ -38161,10 +37031,21 @@ public class MainActivity extends Activity {
         undoLast = previous;
         refreshUndoPill();
         applyParams();
-        if (uiReady && session != null) {
-            showingOriginal = false;
-            setOriginalVisual(false);
-            renderImage();
+        if (uiReady && (session != null || beforeBitmap != null)) {
+            if (shouldUseOpticsDraft()) {
+                opticsDirty = (filmStock != null);
+                if (isRawFile && !isFotuStock(filmStock)) {
+                    opticsWbDirty = wbPreset != wbDecodedPreset
+                            || Math.abs(wbKelvin - wbDecodedKelvin) > 0.5f
+                            || Math.abs(wbTint - wbDecodedTint) > 0.5f;
+                } else {
+                    opticsWbDirty = false;
+                }
+                requestOpticsDraftPreview(false);
+                refreshOpticsModeBar();
+            } else {
+                commitViewOrRender();
+            }
         }
     }
 
@@ -38352,77 +37233,18 @@ public class MainActivity extends Activity {
      *         parameter set -- which is what lets an optics-only edit skip the
      *         render entirely (see `drawLivePreview`).
      */
-    private boolean applyParamsTo(SpektraLabEngine.Session target, String stock, String paper,
-                                  int longEdge, String space, boolean force) {
-        if (force) {
-            // Cold bookkeeping, not a behaviour change: with an empty ledger
-            // every key differs and the loop below sends all of them.
-            deltaSession = null;
-            deltaSent.clear();
-        }
-        if (target == null || stock == null) return false;
-        // **The second engine's ids never go to the first.** `fotu:c200` is not
-        // a profile file name and `load_profile` rejects it outright, which is
-        // E-9000 on whatever UI path happened to send it. Every fotufilm frame
-        // is drawn by `renderFotu`, so there is nothing here to state.
-        if (isFotuStock(stock)) return false;
-        // A null paper used to return here, which meant "sent nothing at all"
-        // rather than "sent everything but the paper".
-        // **And a fotufilm medium is not a paper.** Picking a fotufilm stock
-        // puts `crystal-archive` / `screen` / `endura-premier` into
-        // `printStock`; the first engine has no such profile and answers with
-        // `no profile 'crystal-archive'`. This is the one place all three
-        // callers -- canvas, shelf card, export -- pass through, so the check
-        // belongs here rather than in each of them.
-        // **The sentinel never reaches the engine.** With `scan_film` on the
-        // paper is ignored anyway, but `applyParamsTo` still has to hand it a
-        // profile id it knows, or `no profile '__scan__'` is thrown before the
-        // flag is ever read.
-        // **Per call, not per field.** `scan_film` used to be read off
-        // `printStock`, so once the canvas was on 无相纸 every *thumbnail* also
-        // rendered with the flag set -- and the shelf, which renders one card at
-        // a time through this same function, stopped filling. The medium is an
-        // argument here; it must be read from the argument.
+    private java.util.LinkedHashMap<String, String> buildSpkParamsMap(
+            String stock, String paper, int longEdge, String space) {
         final boolean scanMedium = PAPER_SCAN.equals(paper);
         paper = spkPaperForEngine(paper);
-        pushViewAdjust();
-        pushViewCurves();
         final java.util.LinkedHashMap<String, String> kv = new java.util.LinkedHashMap<>();
         kv.put("film_stock", q(stock));
         kv.put("print_stock", q(paper));
         kv.put("input_color_space", q(isRawFile ? "ProPhoto RGB" : "sRGB"));
         kv.put("input_cctf_decoding", b(!isRawFile));
-        // **The honour system is the user's.** A JPEG used to be forced off
-        // because the engine's default meter is an arithmetic mean and metering
-        // a camera JPEG twice washed it grey. That is a reason not to *default*
-        // it on, not a reason to refuse: a frame someone deliberately asks to
-        // meter is their call, and `protect_highlights` on a JPEG is a
-        // reasonable request. The default for a JPEG is still off.
-        final String meter = sanitizeMeter(meterMethod);
-        // **An export keeps the canvas' own meter, and that is the whole
-        // point.** `auto_exposure` is applied by `node_auto_exposure` in
-        // `film_prefix` -- *before* `scene_latitude` rolls the highlights off --
-        // while `exposure_compensation_ev` is applied in `filming.expose`,
-        // after it. The same number of stops therefore produces two different
-        // pictures (host, 20 MP frame: 21410 vs 10061 mean16, p05 7271 vs 552).
-        // Turning the meter off for the export and moving its EV into
-        // `exposure_compensation_ev` is what made every file look as if the
-        // enlarger exposure had never been touched. The export is the picture
-        // on screen, so it is given the same flag *and* the same EV.
+        final String meter = (!ENABLE_AUTO_EXPOSURE_UI && !isRawFile) ? "" : sanitizeMeter(meterMethod);
         kv.put("auto_exposure", b(!meter.isEmpty()));
-        // **`protect_highlights`, not `balanced`, while the meter is on.**
-        // `balanced` aimed a lamp-in-a-dark-room at mid-grey and put 19 % of the
-        // frame past the paper's white; `protect_highlights` is the same meter
-        // with the highlight end held, two stops lower on that scene (+2.41 vs
-        // +5.41). The default (meter off) keeps `balanced` so the value is
-        // identical to what the reference sends.
         kv.put("auto_exposure_method", q(meter.isEmpty() ? "balanced" : meter));
-        // **Whether this stock is a slide, decided once.** Two switches below
-        // are refused by the engine when it is: "black/white correction on a
-        // directly scanned positive film is not implemented by the native
-        // engine" -- seven sessions in a week, because the two sliders are on
-        // the same page as everything else and nothing stops them being dragged
-        // while a reversal film is loaded.
         final boolean scannedPositive = isPositiveStock(stock) || scanMedium;
         kv.put("scan_film", b(scannedPositive));
         kv.put("output_color_space", q(space == null ? "sRGB" : space));
@@ -38441,9 +37263,6 @@ public class MainActivity extends Activity {
         kv.put("dir_couplers_active", b(true));
         kv.put("dir_couplers_amount", f("%.3f", couplersOn));
         kv.put("scanner_white_correction", b(scannerWhite > 0.5f && !scannedPositive));
-        // The five that used to have no sender. Ranges are the schema's:
-        // scanner.lens_blur 0..20, halation.headroom_ev 0..8,
-        // film_render.density_curve_gamma 0.2..4.
         kv.put("glare_active", b(glareActive > 0.5f));
         kv.put("scanner_lens_blur", f("%.2f", scannerLensBlur));
         kv.put("halation_headroom_ev", f("%.2f", halationHeadroom));
@@ -38453,23 +37272,12 @@ public class MainActivity extends Activity {
         kv.put("output_cctf_encoding", b(outputCctf));
         kv.put("hue_correction", f("%.3f", wireHueCorrection(stock)));
         kv.put("scanner_black_correction", b(scannerBlack > 0.5f && !scannedPositive));
-        // **Ilford Multigrade has no calibrated EDR tone map.** Sending
-        // `extended_dynamic_range` with that paper makes `spk_open` fail
-        // outright -- "print profile 'ilford_multigrade_iv_rc' has no
-        // calibrated EDR tone map" -- and the frame never opens at all. The
-        // switch stays where the user put it; it simply cannot apply here.
         kv.put("extended_dynamic_range",
                 b(edrOn > 0.5f && !"ilford_multigrade_iv_rc".equals(paper)));
         kv.put("camera_filter", q(cameraFilter));
-        // **The solved curve, when it is this stock's.** The fit is one stock at
-        // a time -- the medium lives on the film as much as on the paper -- so a
-        // shelf card printed with another stock keeps the slider's curve.
         final boolean slFit = slFitValid && slFitStock != null && slFitStock.equals(stock);
         kv.put("scene_latitude_active", b(slFit ? slFitActive : sceneLatitudeActive()));
         kv.put("scene_latitude_norm", q(sceneNorm));
-        // **The manual curve outranks the solve.** Everything else the fit
-        // returns is still used -- the shadow side in particular -- but the
-        // three numbers the user is holding go out as they are.
         final boolean hlMan = hlManual && hlRoom > 0.01f;
         kv.put("scene_latitude_highlight_knee", f("%.2f", hlMan ? hlKnee : (slFit ? (float) slFitHk : wireHighlightKnee())));
         kv.put("scene_latitude_highlight_room", f("%.2f", hlMan ? hlRoom : (slFit ? (float) slFitHr : wireHighlightRoom())));
@@ -38477,8 +37285,6 @@ public class MainActivity extends Activity {
         kv.put("scene_latitude_shadow_room", f("%.2f", slFit ? (float) slFitSr : wireShadowRoom()));
         kv.put("scene_latitude_rolloff", f("%.2f", hlMan ? hlRolloff : shadowRolloff));
         kv.put("scene_latitude_max_lift", f("%.2f", maxLift));
-        // **半格对和第二段曲线。** `split` 在不成对时发 0 —— 引擎拿 0 当
-        // 「一格一套曲线」，和根本不发这个字段是同一件事。
         final boolean pair = pairActive();
         kv.put("overscan_pair", b(pair));
         kv.put("scene_latitude_split", f("%.4f", pair ? pairSplit : 0f));
@@ -38487,9 +37293,6 @@ public class MainActivity extends Activity {
         kv.put("scene_latitude_b_highlight_room", f("%.2f", pairHighRoom));
         kv.put("scene_latitude_b_shadow_knee", f("%.2f", pairShadowKnee));
         kv.put("scene_latitude_b_shadow_room", f("%.2f", pairShadowRoom));
-        // RFC-024's contrast mask. `refreshLatitude` is idempotent and cheap;
-        // calling it here means a tier restored from a look or typed into the
-        // field is always the one that goes on the wire.
         refreshLatitude();
         kv.put("contrast_mask_active", b(latActive));
         kv.put("contrast_mask_highlights", f("%.2f", latHl));
@@ -38500,28 +37303,13 @@ public class MainActivity extends Activity {
         kv.put("glare_amount", f("%.3f", glareAmount));
         kv.put("film_format_mm", f("%.1f", wireFormatMm()));
         kv.put("lens_blur_um", f("%.1f", lensBlur));
-        // **A zero-width crop is not a small crop, it is a blank frame.** The
-        // renderer honours the rectangle it is given, so `crop_w == 0` (or a
-        // rectangle pushed outside the frame) comes back as one flat colour --
-        // every film card grey, the canvas grey, and no error anywhere. Clamp
-        // to something that can actually contain pixels.
         final float cropW = Math.max(0.01f, Math.min(1f, geometryCropW));
         final float cropH = Math.max(0.01f, Math.min(1f, geometryCropH));
         final float cropX = Math.max(0f, Math.min(1f - cropW, geometryCropX));
-        final float cropY = Math.max(0f, Math.min(1f - cropH, geometryCropY));
         kv.put("geometry_crop_x", f("%.6f", cropX));
         kv.put("geometry_crop_y", f("%.6f", geometryCropY));
         kv.put("geometry_crop_w", f("%.6f", cropW));
         kv.put("geometry_crop_h", f("%.6f", cropH));
-        // **The engine turns the other way round.** `geometry_rotation_deg`
-        // is counter-clockwise positive (measured: rendering +15 and undoing
-        // it with PIL's +15 matches to 11.7/255, while -15 misses by 42.7),
-        // and Android's `Canvas.rotate` is clockwise positive. The app keeps
-        // the screen convention everywhere -- the gesture, the scale, the
-        // reading, `Look` -- and flips the sign once, here and in
-        // `sendGeometry`, at the boundary. Without it the picture turns one
-        // way under the finger and comes back the other way when the render
-        // lands, which is exactly "一松手，重新渲染完，照片变回原来位置了".
         kv.put("geometry_rotation_deg", f("%.3f", -geometryRotation));
         kv.put("geometry_quarter_turns", Integer.toString(geometryTurns));
         kv.put("geometry_flip_h", b(geometryFlipH));
@@ -38529,28 +37317,7 @@ public class MainActivity extends Activity {
         kv.put("m_filter_shift", f("%.3f", mFilter));
         kv.put("y_filter_shift", f("%.3f", yFilter));
         kv.put("filter_shift_scale", f("%.1f", filterScale));
-        // **0..1 on the slider, 0..0.04 in the engine.** Measured on a real
-        // frame: 0.05 already takes the top 5 % down by 24 %, and 0.5 by 65 %
-        // -- the physics is not linear in the way the number suggested, so the
-        // slider keeps only the usable end.
         kv.put("preflash_exposure", f("%.4f", preflash * 0.2f));
-        // **A print frame is not a carrier this engine has.** The seven gauges the
-        // second engine lays its own film on (Super 35 / 16 mm / Super 8 / 4x5 /
-        // Instax) are `pf:` slots on the host; `spkGateId()` can only answer with
-        // one of the ten rebate carriers. The picture, though, is still cropped to
-        // the *print frame's* ratio, so sending `overscan_active` is a guaranteed
-        // rejection -- measured here with a 1.263 crop:
-        //
-        //   spk_render failed (-5): overscan: a 900 x 504 frame is not the 135
-        //   gate's shape (36.25 x 24.3); crop the picture to the gate first
-        //
-        // and the same line reached a user as 渲染失败 on 1.7.0 with Portra 800 --
-        // a film only this engine has -- which reads as "SpektraLab 引擎用不了".
-        // Switching back to a fotufilm stock worked because the host accepts the
-        // print frame, which is exactly what made the report look film-specific.
-        //
-        // There is no border to draw here, so the frame renders bare; the gate
-        // stays where it is and the second engine gets it back untouched.
         final boolean spkBorder = overscanOn
                 && !(isPrintFrameGauge(overscanFormat) && !isFotuStock(stock));
         kv.put("overscan_active", b(spkBorder));
@@ -38577,9 +37344,45 @@ public class MainActivity extends Activity {
         kv.put("date_imprint_inset_y", f("%.2f", dateInsetY));
         kv.put("date_imprint_size", f("%.2f", dateSize));
         kv.put("date_imprint_ev", f("%.1f", dateEv));
-        // The user's own offset only. The meter's stops travel through the pin
-        // (`pinAutoExposureEv`), which lands in the same node the canvas used.
         kv.put("exposure_compensation_ev", f("%.2f", cameraEv));
+        SelfHeal.applyRules(kv);
+        return kv;
+    }
+
+    private boolean hasSpkEngineDelta(SpektraLabEngine.Session target, String stock, String paper) {
+        if (target == null || target != deltaSession || deltaSent.isEmpty()
+                || pendingGeometry || stock == null || isFotuStock(stock)) {
+            return true;
+        }
+        final java.util.LinkedHashMap<String, String> kv = buildSpkParamsMap(
+                stock, paper == null ? "kodak_portra_endura" : paper, canvasPreviewEdge(), previewSpace);
+        for (java.util.Map.Entry<String, String> e : kv.entrySet()) {
+            final String k = e.getKey();
+            if ("preview_long_edge".equals(k)) continue;
+            if (!e.getValue().equals(deltaSent.get(k))) return true;
+        }
+        return false;
+    }
+
+    private boolean applyParamsTo(SpektraLabEngine.Session target, String stock, String paper,
+                                  int longEdge, String space, boolean force) {
+        if (force) {
+            // Cold bookkeeping, not a behaviour change: with an empty ledger
+            // every key differs and the loop below sends all of them.
+            deltaSession = null;
+            deltaSent.clear();
+        }
+        if (target == null || stock == null) return false;
+        // **The second engine's ids never go to the first.** `fotu:c200` is not
+        // a profile file name and `load_profile` rejects it outright, which is
+        // E-9000 on whatever UI path happened to send it. Every fotufilm frame
+        // is drawn by `renderFotu`, so there is nothing here to state.
+        if (isFotuStock(stock)) return false;
+        pushViewAdjust();
+        pushViewCurves();
+        final java.util.LinkedHashMap<String, String> kv =
+                buildSpkParamsMap(stock, paper, longEdge, space);
+        paper = spkPaperForEngine(paper);
 
         // **What the look is, as one number.** The live preview is twenty-two
         // frames of engine time; keeping it across a slider drag would show the
@@ -38594,12 +37397,6 @@ public class MainActivity extends Activity {
             lookHash = 31L * lookHash + k.hashCode() * 17L + e.getValue().hashCode();
         }
         lastLookHash = lookHash;
-        // **Device rules run before the delta is computed**, so a rule's value
-        // is the one that gets diffed and therefore the one the engine keeps.
-        // Applied after would mean the engine holds the value the rule was
-        // meant to override while the ledger says otherwise. The table is
-        // empty today -- this is the socket, not a change.
-        SelfHeal.applyRules(kv);
         final String delta = deltaFor(target, kv);
         if (delta == null) return false;
         try {
@@ -38972,15 +37769,27 @@ public class MainActivity extends Activity {
                 // shoot-layer field drops that cache inside `spk_set_params`
                 // itself, so a full develop only ever happens on the sliders
                 // that genuinely need one (grain, halation, geometry, rebate).
-                final boolean touched = applyParams(stock, paper, edge);
                 final long liveStart = nowMs();
-                int[] dims = touched ? null : s.resultSize();
-                // {w, h, isSource} -- a source export is the *decoded frame*
-                // in the same slot, and re-reading that under a print's
-                // controls would paint the negative.
-                if (dims != null && dims.length > 2 && dims[2] != 0) dims = null;
-                final boolean reused = dims != null && dims[0] > 0 && dims[1] > 0;
-                if (!reused) dims = s.renderBegin("live", true);
+                pushViewAdjust();
+                pushViewCurves();
+                int[] dims = null;
+                if (!hasSpkEngineDelta(s, stock, paper)) {
+                    final int[] rs = s.resultSize();
+                    if (rs != null && rs.length >= 2 && rs[0] > 0 && rs[1] > 0
+                            && (rs.length < 3 || rs[2] == 0)
+                            && (long) rs[0] * rs[1] <= 12_500_000L) {
+                        dims = rs;
+                    }
+                }
+                final boolean reused = dims != null;
+                final boolean touched = !reused && applyParams(stock, paper, edge);
+                if (!reused) {
+                    dims = touched ? null : s.resultSize();
+                    if (dims != null && dims.length > 2 && dims[2] != 0) dims = null;
+                    if (dims == null || dims[0] <= 0 || dims[1] <= 0) {
+                        dims = s.renderBegin("live", true);
+                    }
+                }
                 final int w = dims[0], h = dims[1];
                 if (w <= 0 || h <= 0) throw new RuntimeException("empty live frame");
                 if (livePixels == null || livePixels.length < w * h) livePixels = new int[w * h];
@@ -39041,7 +37850,8 @@ public class MainActivity extends Activity {
                 return;
             }
             lastRenderedBitmap = out;
-            compare.setAfter(out);
+            if (withGlow) compare.setAfter(out);
+            else compare.setAfterLive(out);
             setStage(1, null);
             // Only a frame that is actually shown updates the bins; a dropped
             // one describes a picture the canvas never had.
@@ -39284,28 +38094,19 @@ public class MainActivity extends Activity {
      * frame.
      */
     private String fotuSourceFile() {
+        return fotuSourceFileFor(sourceUri, rawFilePath);
+    }
+
+    private String fotuSourceFileFor(Uri targetUri, String targetRawPath) {
         String path = null;
-        // **A copy belongs to one photograph.** The path alone is not enough:
-        // `files/import/<name>` is derived from the file name, and a name can
-        // come back (a second card, the same export twice) -- and a path that
-        // outlived its import would otherwise develop the *previous* picture
-        // while the canvas says this one. Reported as 「用 fotu 会显示删除的
-        // 图片，当前的图片不加载」, gone after a cold start for the obvious
-        // reason.
-        final String wantFor = sourceUri == null ? null : sourceUri.toString();
+        final String wantFor = targetUri == null ? null : targetUri.toString();
         if (fotuSourcePath != null && wantFor != null && wantFor.equals(fotuSourcePathFor)
                 && new java.io.File(fotuSourcePath).isFile()) path = fotuSourcePath;
-        else if (rawFilePath != null) path = rawFilePath;
-        else if (sourceUri != null) {
-            // **One attempt per frame, not one per card.** The shelf asks for
-            // this path once for every film it draws; a grant that cannot be
-            // copied used to be re-copied twenty five times in a row, each try
-            // writing and deleting the same few megabytes, and each printing
-            // 「读不到原图文件」 in the log. A re-import
-            // clears this, because it clears `fotuSourcePath`.
-            if (!sourceUri.toString().equals(fotuSourceDead)) {
-                path = getFilePathFromUri(sourceUri);
-                if (path == null) fotuSourceDead = sourceUri.toString();
+        else if (targetRawPath != null) path = targetRawPath;
+        else if (targetUri != null) {
+            if (!targetUri.toString().equals(fotuSourceDead)) {
+                path = getFilePathFromUri(targetUri);
+                if (path == null) fotuSourceDead = targetUri.toString();
             }
         }
         if (path == null) return null;
@@ -39315,23 +38116,16 @@ public class MainActivity extends Activity {
             catch (Throwable ignored) { }
             return null;
         }
-        // **A raw is the engine's own business.** Its codecs carry libraw, and a
-        // JPEG stand-in would throw away the whole point of the file.
-        final boolean raw = rawFilePath != null && path.equals(rawFilePath);
-        // **Ask the bytes, not the name.** The engine read
-        // `1000036421.jpg` and answered "HEIF support is not part of this
-        // build": the file is a HEIC that arrived with a .jpg name (the
-        // picker, QQ and the screenshot tools all do this). Its codecs were
-        // trimmed of HEIF and never had WebP, so the only reliable test is the
-        // header. The canvas already holds the pixels, so those are handed over
-        // instead -- once per frame, and said out loud in the log.
+        final boolean raw = targetRawPath != null && path.equals(targetRawPath);
         if (!raw && !fotuReadable(path)) {
             final String stand = fotuStandInSource(fotuSniff(path));
             if (stand == null) return null;
             path = stand;
         }
-        fotuSourcePath = path;
-        fotuSourcePathFor = wantFor;
+        if (targetUri != null && targetUri.equals(sourceUri)) {
+            fotuSourcePath = path;
+            fotuSourcePathFor = wantFor;
+        }
         return path;
     }
 
@@ -39882,7 +38676,14 @@ public class MainActivity extends Activity {
     private java.io.File fotuDevelop(String id, String medium, int maxEdge, String tag,
                                      boolean withGrain, String extRow,
                                      String extraSlots) throws java.io.IOException {
-        final String source = fotuSourceFile();
+        return fotuDevelopFor(sourceUri, rawFilePath, id, medium, maxEdge, tag, withGrain, extRow, extraSlots);
+    }
+
+    private java.io.File fotuDevelopFor(Uri targetUri, String targetRawPath,
+                                        String id, String medium, int maxEdge, String tag,
+                                        boolean withGrain, String extRow,
+                                        String extraSlots) throws java.io.IOException {
+        final String source = fotuSourceFileFor(targetUri, targetRawPath);
         if (source == null) throw new java.io.IOException("读不到原图文件；请重新导入这一张");
         return fotuDevelopFrom(source, id, medium, maxEdge, tag, withGrain, extRow,
                 !"tif".equals(extRow) && (maxEdge == 0 || maxEdge >= FOTU_REBATE_MIN_EDGE),
@@ -40003,13 +38804,9 @@ public class MainActivity extends Activity {
         final String id = FotuFilm.idOf(stock);
         final String medium = fotuMedium();
         final int gen = ++fotuGeneration;
-        // **Which photograph this frame belongs to.** A develop takes seconds,
-        // and it used to have no identity at all: a pass started on the picture
-        // before an import landed afterwards and painted that picture onto the
-        // new frame's canvas, seeded the shelf's cache with it and labelled the
-        // status with the *new* file's name -- 「导入新照片，卡片和画布还是上一张」.
-        // `renderEpoch` is bumped by every import, and this is what checks it.
         final int epoch = renderEpoch;
+        final Uri renderUri = sourceUri;
+        final String renderRawPath = rawFilePath;
         stopPrefetch();
         fotuRendering = true;
         rendering = true;
@@ -40042,7 +38839,7 @@ public class MainActivity extends Activity {
             Throwable failure = null;
             try {
                 final int fotuEdge = fotuPreviewEdge();
-                final String source = fotuSourceFile();
+                final String source = fotuSourceFileFor(renderUri, renderRawPath);
                 if (source == null) throw new java.io.IOException("读不到原图文件；请重新导入这一张");
                 file = fotuDevelopFrom(source, id, medium, fotuEdge, "p", true, "jpg",
                         fotuEdge == 0 || fotuEdge >= FOTU_REBATE_MIN_EDGE,
@@ -40150,11 +38947,13 @@ public class MainActivity extends Activity {
                 if (shown != null && !shown.isRecycled()) {
                     try {
                         final int sw = shown.getWidth(), sh = shown.getHeight();
-                        if ((long) sw * sh <= 12_000_000L) {
+                        if ((long) sw * sh <= 16_800_000L) {
                             final int[] settled = new int[sw * sh];
                             shown.getPixels(settled, 0, sw, 0, 0, sw, sh);
                             keepStrengthPair(settled, sw, sh, "live");
                             if (strengthMixActive() && strengthSrc != null) applyStrengthToBitmap(shown);
+                        } else {
+                            forgetStrengthPair();
                         }
                     } catch (Throwable ignored) { }
                 }
@@ -40163,10 +38962,11 @@ public class MainActivity extends Activity {
                 if (compare != null) compare.setAfter(shown);
                 setStage(1, sourceUri == null ? null : getFileName(sourceUri));
                 if (histogram != null) histogram.setBitmap(shown);
-                cacheFilmThumb(stock, shown);
+                cacheFilmThumbFor(renderUri, epoch, stock, shown);
                 updateCardThumb(stock);
                 updateFilmSelection();
                 refreshPanelLocks();
+                refreshOpticsModeBar();
                 statusText.setText("FOTUFILM · " + FotuFilm.mediumLabel(medium)
                         + " · " + ms + " ms");
                 CrashTrail.mark(this, "fotu:done " + ms + "ms");
@@ -40227,6 +39027,8 @@ public class MainActivity extends Activity {
         // Same identity as the full render: a drag frame must not land on a
         // photograph it was not drawn from.
         final int epoch = renderEpoch;
+        final Uri liveUri = sourceUri;
+        final String liveRawPath = rawFilePath;
         final String geo = fotuGeoSlot();
         fotuRendering = true;
         final int edge = settled ? FOTU_LIVE_EDGE : FOTU_DRAG_EDGE;
@@ -40235,7 +39037,7 @@ public class MainActivity extends Activity {
             java.io.File file = null;
             Bitmap frame = null;
             try {
-                file = fotuDevelop(id, medium, edge, "l", false, "jpg", geo);
+                file = fotuDevelopFor(liveUri, liveRawPath, id, medium, edge, "l", false, "jpg", geo);
                 frame = BitmapFactory.decodeFile(file.getAbsolutePath());
             } catch (Throwable ignored) {
             } finally {
@@ -40263,7 +39065,10 @@ public class MainActivity extends Activity {
                     if (live != drawn) drawn.recycle();
                     showingOriginal = false;
                     setOriginalVisual(false);
-                    if (compare != null) compare.setAfter(live);
+                    if (compare != null) {
+                        if (settled) compare.setAfter(live);
+                        else compare.setAfterLive(live);
+                    }
                 }
                 if (fotuLivePending) {
                     fotuLivePending = false;
@@ -41128,10 +39933,14 @@ public class MainActivity extends Activity {
                 // The chain at 800 px is about a fifth of a second now that the
                 // host keeps the decoded scene and the tables, so the canvas can
                 // follow the finger instead of waiting for the release.
-                if (bar.isDragging()) requestFotuLive();
+                if (bar.isDragging() && sb != strengthBar) requestFotuLive();
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) {
+                if (sb == strengthBar) {
+                    commitFilmStrength();
+                    return;
+                }
                 if (uiReady && isFotuStock(filmStock)) {
                     showingOriginal = false;
                     renderFotu();
@@ -41144,6 +39953,10 @@ public class MainActivity extends Activity {
         value.setOnClickListener(v ->
                 editNumber(title, lo, hi, get.get(), nv -> set.accept(nv), () -> {
                     for (Runnable r : fotuRefreshers) r.run();
+                    if (bar == strengthBar) {
+                        commitFilmStrength();
+                        return;
+                    }
                     if (uiReady && isFotuStock(filmStock)) {
                         showingOriginal = false;
                         renderFotu();
@@ -41159,6 +39972,10 @@ public class MainActivity extends Activity {
             bar.setProgress(resetProgress);
             set.accept(home);
             value.setText(String.format(java.util.Locale.US, "%.2f", home));
+            if (bar == strengthBar) {
+                commitFilmStrength();
+                return;
+            }
             if (uiReady && isFotuStock(filmStock)) {
                 showingOriginal = false;
                 setOriginalVisual(false);
@@ -41411,8 +40228,7 @@ public class MainActivity extends Activity {
         final View[] strength = fotuRow(fotuBody, "胶片强度",
                 0f, 1f, () -> filmStrength, v -> {
                     filmStrength = v;
-                    applyStrengthToCanvas();
-                    schedulePersist();
+                    if (lrFilmBrowser != null) lrFilmBrowser.syncStrengthReadout(v);
                 },
                 "100 = 完整的胶片；调低就与原片混合 —— 肤色跟着原片回来", 1f);
         strengthBar = strength != null && strength.length > 1 && strength[1] instanceof SeekBar
@@ -41688,6 +40504,7 @@ public class MainActivity extends Activity {
         // "删掉全部缩略图后导入按钮有时候会消失" report.
         final int renderedFrame = currentFrame;
         final int renderedEpoch = renderEpoch;
+        final Uri renderedUri = sourceUri;
         // **Which geometry this render is allowed to speak for.** A render the
         // commit did not wait for carries the angle from before it, and letting
         // it take the preview turn off is exactly the frame that jumps back.
@@ -41796,13 +40613,32 @@ public class MainActivity extends Activity {
                 // dial can mix the two without a render. Read back after the glow
                 // -- a mix that dropped the glow would make the canvas disagree
                 // with the export the moment the dial left 100.
-                if (w * h <= 12_000_000) {
+                if ((long) w * h <= 16_800_000L) {
                     try {
                         final int[] settled = new int[w * h];
                         bmp.getPixels(settled, 0, w, 0, 0, w, h);
                         keepStrengthPair(settled, w, h, "live");
                         if (strengthMixActive() && strengthSrc != null) applyStrengthToBitmap(bmp);
                     } catch (Throwable ignored) { }
+                } else {
+                    forgetStrengthPair();
+                    if (strengthMixActive()) {
+                        try {
+                            final int[] sd = session.exportSource("live");
+                            if (sd != null && sd[0] == w && sd[1] == h) {
+                                final int band = Math.max(1, Math.min(h, 256));
+                                final int[] devBand = new int[w * band];
+                                final int[] srcBand = new int[w * band];
+                                for (int y = 0; y < h; y += band) {
+                                    final int n = Math.min(band, h - y);
+                                    if (session.copyArgbRange(srcBand, y, n) != w * n) break;
+                                    bmp.getPixels(devBand, 0, w, 0, y, w, n);
+                                    mixTowardSource(devBand, srcBand, filmStrength);
+                                    bmp.setPixels(devBand, 0, w, 0, y, w, n);
+                                }
+                            }
+                        } catch (Throwable ignored) { }
+                    }
                 }
                 CrashTrail.markNow(MainActivity.this, "render:setPixels");
                 // **The canvas, not just the export.** The reports say the ruler
@@ -41827,7 +40663,8 @@ public class MainActivity extends Activity {
                         }
                     } catch (Throwable ignored) { }
                 }
-                session.renderEnd();
+                // Keep native g_result resident so subsequent view-layer optics/local edits
+                // can re-read via copyArgbRange in ~20 ms without re-running film simulation.
                 CrashTrail.markNow(MainActivity.this, "render:end");
                 // What the meter did to *this* frame. A render that looks dark
                 // is either the film's curve or an exposure the engine decided
@@ -41964,7 +40801,7 @@ public class MainActivity extends Activity {
                     // with the render, not with the tab that displays it.
                     if (histogram != null) histogram.setBitmap(bmp);
                     refreshComparePill();
-                    cacheFilmThumb(renderedStock, bmp);
+                    cacheFilmThumbFor(renderedUri, renderedEpoch, renderedStock, bmp);
                     updateCardThumb(renderedStock);
                     updateFilmSelection();
                     // A user render stops the queue so it can own the GPU. Put
@@ -41974,6 +40811,7 @@ public class MainActivity extends Activity {
                     // -- and it is the only place that does.
                     refreshPanelLocks();
                     setOriginalVisual(false);
+                    refreshOpticsModeBar();
                     updateFilmSelection();
                     final int[] bands = blackBands(bmp);
                     statusText.setText("Preview ready " + fw + "×" + fh);
@@ -42092,6 +40930,178 @@ public class MainActivity extends Activity {
                 if (code == 1001 || code == 1009) offerSmallerImport();
             }
         }).start();
+    }
+
+    private void commitOpticsToFilmEngine(boolean fromButton) {
+        if (!uiReady) return;
+        if (filmStock == null) {
+            if (fromButton) showInAppToast("请先在「胶片」页选择一款胶片");
+            return;
+        }
+        if (isFotuStock(filmStock)) {
+            showingOriginal = false;
+            setOriginalVisual(false);
+            renderFotu();
+            return;
+        }
+        if (session != null && lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled()
+                && !wbDecoding && !opticsWbDirty && !rendering && !pendingRender) {
+            reapplySpkViewOnly(fromButton);
+            return;
+        }
+        if (session != null) {
+            showingOriginal = false;
+            setOriginalVisual(false);
+            renderImage();
+        }
+    }
+
+    /**
+     * Commits an optics/local view-layer edit: uses source-draft preview when
+     * active, zero-rerender SPK view-layer reuse when possible, or full render.
+     */
+    private void commitViewOrRender() {
+        if (!uiReady) return;
+        if (shouldUseOpticsDraft()) {
+            opticsDirty = true;
+            requestOpticsDraftPreview(false);
+            scheduleUndo();
+            refreshOpticsModeBar();
+            return;
+        }
+        commitOpticsToFilmEngine(false);
+    }
+
+    /**
+     * Re-applies view-layer math (`g_adjust` + curves + glow + strength + frame)
+     * over the already rendered native `g_result` buffer (~15-30 ms, zero film rerender).
+     * Falls back to `renderImage()` if `g_result` was overwritten or engine params changed.
+     */
+    private void reapplySpkViewOnly() {
+        reapplySpkViewOnly(false);
+    }
+
+    private void reapplySpkViewOnly(boolean fromButton) {
+        final SpektraLabEngine.Session s = session;
+        final String stock = filmStock;
+        if (s == null || stock == null || isFotuStock(stock)) return;
+        final String paper = printStock == null ? "kodak_portra_endura" : printStock;
+        final int renderedFrame = currentFrame;
+        final int renderedEpoch = renderEpoch;
+        final Uri renderedUri = sourceUri;
+        final int fullGen = fullGeneration.get();
+
+        new Thread(() -> {
+            Bitmap outBmp = null;
+            Bitmap plainBmp = null;
+            int rw = 0, rh = 0;
+            boolean needFullRender = false;
+            synchronized (renderMutex) {
+                if (s != session || rendering || fullGen != fullGeneration.get()
+                        || renderedEpoch != renderEpoch) {
+                    return;
+                }
+                if (hasSpkEngineDelta(s, stock, paper)) {
+                    needFullRender = true;
+                } else {
+                    final int[] dims = s.resultSize();
+                    if (dims == null || dims.length < 2 || dims[0] <= 0 || dims[1] <= 0
+                            || (dims.length > 2 && dims[2] != 0)) {
+                        needFullRender = true;
+                    } else {
+                        try {
+                            rw = dims[0];
+                            rh = dims[1];
+                            pushViewAdjust();
+                            pushViewCurves();
+                            final int[] pixels = new int[rw * rh];
+                            if (s.copyArgbRange(pixels, 0, rh) != rw * rh) {
+                                needFullRender = true;
+                            } else {
+                                plainBmp = newFrameBitmap(rw, rh);
+                                plainBmp.setPixels(pixels, 0, rw, 0, 0, rw, rh);
+                                glowInPlace(plainBmp);
+                                if ((long) rw * rh <= 16_800_000L) {
+                                    try {
+                                        final int[] settled = new int[rw * rh];
+                                        plainBmp.getPixels(settled, 0, rw, 0, 0, rw, rh);
+                                        keepStrengthPair(settled, rw, rh, "live");
+                                        if (strengthMixActive() && strengthSrc != null) {
+                                            applyStrengthToBitmap(plainBmp);
+                                        }
+                                    } catch (Throwable ignored) { }
+                                } else {
+                                    forgetStrengthPair();
+                                    if (strengthMixActive()) {
+                                        try {
+                                            final int[] sd = s.exportSource("live");
+                                            if (sd != null && sd[0] == rw && sd[1] == rh) {
+                                                final int band = Math.max(1, Math.min(rh, 256));
+                                                final int[] devBand = new int[rw * band];
+                                                final int[] srcBand = new int[rw * band];
+                                                for (int y = 0; y < rh; y += band) {
+                                                    final int n = Math.min(band, rh - y);
+                                                    if (s.copyArgbRange(srcBand, y, n) != rw * n) break;
+                                                    plainBmp.getPixels(devBand, 0, rw, 0, y, rw, n);
+                                                    mixTowardSource(devBand, srcBand, filmStrength);
+                                                    plainBmp.setPixels(devBand, 0, rw, 0, y, rw, n);
+                                                }
+                                            }
+                                        } catch (Throwable ignored) { }
+                                    }
+                                }
+                                outBmp = frameApply(plainBmp);
+                            }
+                        } catch (Throwable t) {
+                            needFullRender = true;
+                        }
+                    }
+                }
+            }
+
+            if (needFullRender) {
+                runOnUiThread(() -> {
+                    if (renderedEpoch != renderEpoch || currentFrame != renderedFrame
+                            || session == null || filmStock == null) {
+                        return;
+                    }
+                    showingOriginal = false;
+                    setOriginalVisual(false);
+                    renderImage();
+                });
+                return;
+            }
+
+            final Bitmap framed = outBmp;
+            final Bitmap rawOut = plainBmp;
+            final int fw = rw, fh = rh;
+            if (framed == null) return;
+            runOnUiThread(() -> {
+                if (renderedEpoch != renderEpoch || currentFrame != renderedFrame || session == null) {
+                    return;
+                }
+                showingOriginal = false;
+                setOriginalVisual(false);
+                if (compare != null) compare.setAfter(framed);
+                setStage(1, null);
+                lastRenderedBitmap = framed;
+                if (currentFrame >= 0 && currentFrame < frames.size()) {
+                    persistLibThumb(frames.get(currentFrame), framed);
+                }
+                if (histogram != null && rawOut != null && !rawOut.isRecycled()) {
+                    histogram.setBitmap(rawOut);
+                }
+                refreshComparePill();
+                cacheFilmThumbFor(renderedUri, renderedEpoch, stock, rawOut != null ? rawOut : framed);
+                updateCardThumb(stock);
+                updateFilmSelection();
+                refreshPanelLocks();
+                refreshOpticsModeBar();
+                statusText.setText((fromButton ? "已合成胶片效果 " : "光学已更新 ") + fw + "×" + fh);
+                if (fromButton) showInAppToast("已合成至胶片成片");
+                scheduleUndo();
+            });
+        }, "spk-view-reapply").start();
     }
 
     /**
@@ -42308,6 +41318,9 @@ public class MainActivity extends Activity {
         final boolean has = !showingOriginal && liveClipForCurrentFrame() != null;
         liveBadge.setVisibility(has ? View.VISIBLE : View.GONE);
         if (!has) stopLivePreview();
+        if (histogram != null && histogram.getCorner() == HistogramView.CORNER_TOP_RIGHT) {
+            applyHistogramLayout(false);
+        }
     }
 
     /**
@@ -44188,11 +43201,14 @@ public class MainActivity extends Activity {
 
     /** Take the grant, or keep a copy that survives a restart. Null on failure. */
     private Uri persistOrCopy(Uri uri) {
-        try {
-            getContentResolver().takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            return uri;
-        } catch (Throwable ignored) { }
+        if (uri == null) return null;
+        if (!isTransientPickerUri(uri)) {
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (hasPersistedReadGrant(uri)) return uri;
+            } catch (Throwable ignored) { }
+        }
         return privateCopy(uri);
     }
 
@@ -45109,7 +44125,7 @@ public class MainActivity extends Activity {
         // params, the forced delta and the pin all have to agree: the canvas'
         // meter flag, the canvas' EV, and only the *user's* offset in
         // `exposure_compensation_ev` (see `applyParamsTo`).
-        final String exportMeter = sanitizeMeter(meterMethod);
+        final String exportMeter = (!ENABLE_AUTO_EXPOSURE_UI && !isRawFile) ? "" : sanitizeMeter(meterMethod);
         final boolean exportAutoExposure = !exportMeter.isEmpty();
         // Only the frame the canvas last measured may hand its EV over; a batch
         // walks the strip without rendering, so the previous frame's EV would
@@ -46468,7 +45484,7 @@ public class MainActivity extends Activity {
                 if (snap != null) persistLibThumb(frames.get(currentFrame), snap);
             }
         } catch (Throwable ignored) { }
-        saveSessionState();
+        saveSessionState(true);
         super.onPause();
     }
 
@@ -46537,11 +45553,20 @@ public class MainActivity extends Activity {
         if (curveStage != null) { closeViewTool(); return true; }
         if (negMode) { leaveNegative(); return true; }
         if (!landscapeMode && !panelCollapsed) {
+            if (activeTabIndex == 0 && lrFilmBrowser != null && lrFilmBrowser.isCategoryDetailOpen()) {
+                lrFilmBrowser.backToCategories();
+                return true;
+            }
             if (activeTabIndex == 4 && composeSubPage != 0) {
                 showComposePage(0);
                 return true;
             }
             setPanelCollapsed(true);
+            return true;
+        }
+        if (landscapeMode && activeTabIndex == 0 && lrFilmBrowser != null
+                && lrFilmBrowser.isCategoryDetailOpen()) {
+            lrFilmBrowser.backToCategories();
             return true;
         }
         if (landscapeMode && activeTabIndex == 4 && composeSubPage != 0) {
@@ -46574,6 +45599,7 @@ public class MainActivity extends Activity {
         stopPrefetch();
         cancelLivePreview();
         if (lrLibrary != null) lrLibrary.destroy();
+        opticsPreview.destroy();
         libThumbExecutor.shutdownNow();
         // Session *and* engine go down under the same lock the render runs
         // under: a shelf card that is mid-`renderBegin` is holding device
