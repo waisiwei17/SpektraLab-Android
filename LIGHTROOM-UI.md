@@ -6,6 +6,7 @@
 > **当前版本**：`1.7.4t-lr2`（`versionCode = 840`）  
 > **修改范围**：仅 Android UI / 交互层与 Windows 构建脚本；C++ / Vulkan / Halide 引擎及 `CC BY-SA 4.0` 光谱数据未改动  
 > **公开源码仓库**：<https://github.com/waisiwei17/SpektraLab-Android>  
+> **架构与维护手册（供开发者与 AI 阅读）**：详见 [**`MAINTENANCE.md`**](MAINTENANCE.md)  
 > **开源协议**：`GPL-3.0-or-later`（详见 [LICENSE](LICENSE) 与 [AI-NOTICE.md](AI-NOTICE.md)）
 
 ---
